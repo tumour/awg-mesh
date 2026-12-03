@@ -5,6 +5,8 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  # Релиз вызывает этот же набор проверок на коммите тега (release.yml).
+  workflow_call:
 
 jobs:
   test:

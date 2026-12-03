@@ -1,182 +1,151 @@
 package interop
 
 import (
-	"crypto/rand"
-	"encoding/binary"
 	"fmt"
-	"net"
-	"runtime"
-	"sync"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/tumour/awg-mesh/internal/awgparams"
 )
 
-// Защита WireGuard от handshake-флуда: нода «под нагрузкой» (очередь handshake'ов
-// >= 128) на initiation без верного MAC2 отвечает cookie-reply, и инициатор обязан
-// повторить initiation с MAC2, посчитанным из cookie. Это отдельный тип пакета (S3/H3),
-// который обычный трафик не задействует. В смешанном mesh (часть нод на 0.2.x) обмен
-// cookie обязан работать между версиями — иначе флуд на публичный порт отрезает от
-// неё ноды другой версии.
+// Защита WireGuard от handshake-флуда: нода «под нагрузкой» на initiation без верного
+// MAC2 отвечает cookie-reply, и инициатор обязан повторить initiation с MAC2, посчитанным
+// из cookie. Это отдельный тип пакета (S3/H3), обычный трафик его не задействует. В
+// смешанном mesh обмен cookie обязан работать между версиями библиотеки.
 //
-// Тест доказывает, а не надеется: (1) публичная нода реально под нагрузкой
-// (IsUnderLoad самой библиотеки); (2) cookie-reply реально дошёл до сокета инициатора;
-// (3) пока флуд продолжается, handshake завершается и трафик идёт — значит, cookie
-// понят и MAC2 принят.
-func TestInterop_CookieReplyUnderLoad(t *testing.T) {
-	combos := [][2]string{{"old", "new"}, {"new", "old"}, {"new", "new"}, {"old", "old"}}
-	for _, c := range combos {
+// Нагрузка выставляется в состоянии device (forceUnderLoad), а не настоящим флудом: флуд
+// держит её урывками (пробелы до секунд), в пробел initiation принимается без проверки
+// MAC2, и тест зеленеет, ничего не доказав.
+
+var cookieCombos = [][2]string{{"old", "new"}, {"new", "old"}, {"new", "new"}, {"old", "old"}}
+
+// cookiePair: pub на pubParams, nat на natParams; load — держать pub под нагрузкой.
+// Счётчик cookie у nat ищет пакеты в формате ОТПРАВИТЕЛЯ (pub).
+func cookiePair(t *testing.T, natLib, pubLib string, natParams, pubParams awgparams.Params, load bool) (nat, pub *node) {
+	t.Helper()
+	nat = newNode(t, natLib, "nat", "100.64.0.10")
+	pub = newNode(t, pubLib, "pub", "100.64.0.11")
+	pub.configure(t, pubParams, awgparams.LocalObf{}, peerUAPI(t, nat, ""))
+	port := pub.port(t)
+	if load {
+		forceUnderLoad(t, pub)
+	}
+	shape := pubParams
+	nat.cookieShape.Store(&shape)
+	nat.configure(t, natParams, awgparams.DefaultLocalObf(), peerUAPI(t, pub, fmt.Sprintf("127.0.0.1:%d", port)))
+	return nat, pub
+}
+
+// handshakeDone — принял ли device хоть один handshake (состояние, а не таймаут).
+func handshakeDone(t *testing.T, n *node) bool {
+	t.Helper()
+	s, err := n.d.IpcGet()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range strings.Split(s, "\n") {
+		if v, ok := strings.CutPrefix(line, "last_handshake_time_sec="); ok && v != "0" {
+			return true
+		}
+	}
+	return false
+}
+
+// Контроль: без нагрузки cookie не появляется. Иначе счётчик cookie считает не то.
+func TestInterop_NoCookieWithoutLoad(t *testing.T) {
+	for _, c := range cookieCombos {
 		t.Run(c[0]+"-nat/"+c[1]+"-pub", func(t *testing.T) {
+			t.Parallel()
 			p := generate(t)
-			r := connectUnderLoad(t, c[0], c[1], p, p, 20*time.Second)
-			if !r.connected {
-				t.Fatalf("под флудом не связались (cookie-reply получено: %d)", r.cookies)
+			nat, pub := cookiePair(t, c[0], c[1], p, p, false)
+			if !reachable(t, nat, pub, upWithin) {
+				t.Fatal("без нагрузки не связались")
 			}
-			if r.cookies == 0 {
-				t.Fatal("cookie-reply до инициатора не дошёл — путь cookie не задействован, тест ничего не доказал")
-			}
-			if !r.underLoadAtEnd {
-				t.Fatal("к моменту handshake'а pub вышла из-под нагрузки — MAC2 мог не проверяться")
-			}
-			if !reachable(t, r.pub, r.nat, upWithin) {
-				t.Fatal("pub→nat не доходит после handshake'а через cookie")
+			if n := nat.cookies.Load(); n != 0 {
+				t.Fatalf("без нагрузки пришло cookie: %d", n)
 			}
 		})
 	}
 }
 
-// Сторож самого теста: S3 влияет ТОЛЬКО на cookie-reply. С расхождением S3 пара обязана
-// связываться без флуда (контроль) и НЕ связываться под флудом (инициатор не разбирает
-// cookie → не может посчитать MAC2). Если под флудом связь есть — тест выше не проверяет
-// cookie (device не был под нагрузкой или MAC2 не проверялся), и его зелёный ничего не значит.
+// Под нагрузкой пара связывается через cookie. Нагрузка не прерывается, значит принятый
+// handshake прошёл проверку MAC2.
+func TestInterop_CookieReplyUnderLoad(t *testing.T) {
+	for _, c := range cookieCombos {
+		t.Run(c[0]+"-nat/"+c[1]+"-pub", func(t *testing.T) {
+			t.Parallel()
+			p := generate(t)
+			nat, pub := cookiePair(t, c[0], c[1], p, p, true)
+			// Повтор с MAC2 идёт по таймеру REKEY_TIMEOUT (5 с).
+			if !reachable(t, nat, pub, 30*time.Second) {
+				t.Fatalf("под нагрузкой не связались (cookie получено: %d)", nat.cookies.Load())
+			}
+			if nat.cookies.Load() == 0 {
+				t.Fatal("связались без cookie — нагрузка не действовала")
+			}
+			if !pub.d.IsUnderLoad() {
+				t.Fatal("нагрузка кончилась раньше теста — MAC2 мог не проверяться")
+			}
+			if !reachable(t, pub, nat, upWithin) {
+				t.Fatal("обратно трафик не идёт")
+			}
+		})
+	}
+}
+
+// Сторож: S3 влияет только на cookie. При разном S3 инициатор не разберёт cookie, поэтому
+// под нагрузкой handshake не должен пройти никогда, а без нагрузки — обязан. Ждём не время,
+// а событие: вторая cookie значит, что и повтор отвергнут по MAC2.
 func TestInterop_CookieHarnessDependsOnCookie(t *testing.T) {
-	pubP := generate(t)
-	natP := pubP
-	natP.S3++
+	for _, c := range cookieCombos {
+		t.Run(c[0]+"-nat/"+c[1]+"-pub", func(t *testing.T) {
+			t.Parallel()
+			pubP := generate(t)
+			natP := pubP
+			natP.S3++
 
-	nat, pub := pair(t, "new", "new", natP, awgparams.LocalObf{}, awgparams.LocalObf{})
-	if !reachable(t, nat, pub, upWithin) {
-		t.Fatal("контроль: без флуда расхождение S3 не должно мешать связи")
-	}
-
-	r := connectUnderLoad(t, "new", "new", natP, pubP, 12*time.Second)
-	if r.cookies == 0 {
-		t.Fatal("под флудом pub не прислала cookie-reply — нагрузка не достигнута")
-	}
-	if r.connected {
-		t.Fatal("под флудом связались, хотя инициатор не может разобрать cookie — MAC2 не проверялся, cookie-тест ничего не доказывает")
-	}
-}
-
-type loadResult struct {
-	nat, pub       *node
-	connected      bool
-	cookies        int64
-	underLoadAtEnd bool
-}
-
-// connectUnderLoad: pub (pubParams) держится под флудом, nat (natParams) стучится к ней.
-// cookies — сколько cookie-reply в формате pub дошло до сокета nat.
-func connectUnderLoad(t *testing.T, natLib, pubLib string, natParams, pubParams awgparams.Params, within time.Duration) loadResult {
-	t.Helper()
-	nat := newNode(t, natLib, "nat", "100.64.0.10")
-	pub := newNode(t, pubLib, "pub", "100.64.0.11")
-	pub.configure(t, pubParams, awgparams.LocalObf{}, peerUAPI(t, nat, ""))
-	port := pub.port(t)
-
-	// Один поток: приёмник device вычитывает пачку датаграмм (до 128 за recvmmsg) и
-	// кладёт её в очередь handshake'ов раньше, чем обработчики её разберут, — нагрузка
-	// детерминирована. На многоядерной машине MAC1-отсев успевает за флудом, и очередь до
-	// порога «под нагрузкой» доходит через раз.
-	prev := runtime.GOMAXPROCS(1)
-	defer runtime.GOMAXPROCS(prev)
-
-	stop := startHandshakeFlood(t, port, pubParams)
-	defer stop()
-	stopKeeper := keepUnderLoad(pub)
-	defer stopKeeper()
-	waitUnderLoad(t, pub)
-
-	shape := pubParams // ищем cookie-reply в формате ОТПРАВИТЕЛЯ — что реально пришло по проводу
-	nat.cookieShape.Store(&shape)
-	nat.configure(t, natParams, awgparams.DefaultLocalObf(), peerUAPI(t, pub, fmt.Sprintf("127.0.0.1:%d", port)))
-
-	// Ретрай initiation с MAC2 идёт по таймеру REKEY_TIMEOUT (5 с + джиттер).
-	connected := reachable(t, nat, pub, within)
-	return loadResult{nat: nat, pub: pub, connected: connected, cookies: nat.cookies.Load(), underLoadAtEnd: pub.d.IsUnderLoad()}
-}
-
-// startHandshakeFlood заливает порт мусорными initiation (размер S1+148, тип из H1):
-// device ставит их в очередь handshake'ов, где они отсеиваются по MAC1. Флуд — ИМПУЛЬСАМИ:
-// пачка поднимает очередь выше порога «под нагрузкой» (128), а статус держится секунду
-// после пика, — так device всё время «под нагрузкой», но очередь не забита до предела
-// (1024): при забитой настоящая initiation просто не влезает и отбрасывается, и тест
-// проверял бы переполнение, а не cookie. Возвращает stop.
-func startHandshakeFlood(t *testing.T, port int, p awgparams.Params) (stop func()) {
-	t.Helper()
-	const (
-		burst = 300                    // > 128 (порог), << 1024 (ёмкость очереди)
-		pause = 150 * time.Millisecond // << 1 с (сколько держится «под нагрузкой»)
-	)
-	conn, err := net.DialUDP("udp", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port})
-	if err != nil {
-		t.Fatal(err)
-	}
-	done := make(chan struct{})
-	finished := make(chan struct{})
-	go func() {
-		defer close(finished)
-		defer conn.Close()
-		pkt := make([]byte, p.S1+148)
-		for {
-			for i := 0; i < burst; i++ {
-				_, _ = rand.Read(pkt)
-				binary.LittleEndian.PutUint32(pkt[p.S1:], p.H1.Min)
-				_, _ = conn.Write(pkt)
+			nat, pub := cookiePair(t, c[0], c[1], natP, pubP, false)
+			if !reachable(t, nat, pub, upWithin) {
+				t.Fatal("контроль: без нагрузки разный S3 не должен мешать связи")
 			}
-			select {
-			case <-done:
-				return
-			case <-time.After(pause):
+
+			nat, pub = cookiePair(t, c[0], c[1], natP, pubP, true)
+			deadline := time.Now().Add(30 * time.Second)
+			for nat.cookies.Load() < 2 {
+				if time.Now().After(deadline) {
+					t.Fatalf("под нагрузкой пришло cookie: %d, нужно 2 — отказ повтору не доказан", nat.cookies.Load())
+				}
+				if reachable(t, nat, pub, 200*time.Millisecond) {
+					t.Fatal("связались, хотя инициатор не может разобрать cookie — MAC2 не проверялся")
+				}
 			}
-		}
-	}()
-	var once sync.Once
-	return func() { once.Do(func() { close(done); <-finished }) }
+			if handshakeDone(t, pub) {
+				t.Fatal("pub приняла handshake без верного MAC2")
+			}
+		})
+	}
 }
 
-// keepUnderLoad держит статус «под нагрузкой» на всё время флуда. Device обновляет его
-// (IsUnderLoad: очередь >= 128 → «под нагрузкой ещё 1 с») только на пакетах с ВЕРНЫМ
-// MAC1, а мусор флуда отсеивается раньше — к моменту повторной initiation (через 5 с)
-// статус успевал бы истечь, и device принял бы её БЕЗ проверки MAC2: тест прошёл бы, не
-// доказав совместимость cookie. Частый опрос во время пачек делает то же, что сделал бы
-// флуд с верным MAC1 (атакующий, знающий публичный ключ).
-func keepUnderLoad(n *node) (stop func()) {
-	done := make(chan struct{})
-	finished := make(chan struct{})
-	go func() {
-		defer close(finished)
-		for {
-			select {
-			case <-done:
-				return
-			case <-time.After(time.Millisecond):
-				n.d.IsUnderLoad()
-			}
+// Поле библиотеки переименуют или сменят тип — тесты обязаны упасть, а не работать впустую.
+func TestUnderLoadField_FailsLoudly(t *testing.T) {
+	type noRate struct{ x int }
+	type noField struct{ rate struct{ other atomic.Int64 } }
+	type wrongType struct {
+		rate struct{ underLoadUntil int64 }
+	}
+	for name, d := range map[string]any{
+		"нет rate": &noRate{}, "нет поля": &noField{}, "другой тип": &wrongType{},
+		"не указатель": noRate{}, "nil": nil,
+	} {
+		if f, err := underLoadField(d); err == nil || f != nil {
+			t.Errorf("%s: ошибки нет", name)
 		}
-	}()
-	var once sync.Once
-	return func() { once.Do(func() { close(done); <-finished }) }
-}
-
-func waitUnderLoad(t *testing.T, n *node) {
-	t.Helper()
-	deadline := time.Now().Add(upWithin)
-	for !n.d.IsUnderLoad() {
-		if time.Now().After(deadline) {
-			t.Fatalf("%s(%s): флуд не загнал device под нагрузку — cookie не проверить", n.name, n.lib)
+	}
+	for _, lib := range []string{"old", "new"} {
+		if f, err := underLoadField(newNode(t, lib, "n", "100.64.0.20").d); err != nil || f == nil {
+			t.Errorf("%s: поле не найдено: %v", lib, err)
 		}
-		time.Sleep(10 * time.Millisecond)
 	}
 }

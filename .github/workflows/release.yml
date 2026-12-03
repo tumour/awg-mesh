@@ -9,8 +9,16 @@ permissions:
   contents: write   # for creating Release + uploading assets
 
 jobs:
+  # Весь CI на коммите тега. Красный CI = нет пакетов, релиза и фида: ноды ставят пакеты
+  # из фида сами. Прав на запись и секретов подписи у проверок нет.
+  ci:
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
   release:
     name: build .deb + create release
+    needs: ci
     runs-on: ubuntu-latest
     outputs:
       feed: ${{ steps.prep.outputs.feed }}
