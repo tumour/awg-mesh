@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/tumour/awg-mesh/internal/awgparams"
+	"github.com/tumour/awg-mesh/internal/awgparams/awgtest"
 	"github.com/tumour/awg-mesh/internal/proto"
 	"github.com/tumour/awg-mesh/internal/state"
 	"github.com/tumour/awg-mesh/internal/wgkey"
@@ -29,11 +30,19 @@ func genKey(t *testing.T) (wgkey.Private, wgkey.Public) {
 // возвращает его адрес, psk и pubkey для клиентского Join.
 func startSeed(t *testing.T) (addr string, psk []byte, seedPub wgkey.Public) {
 	t.Helper()
+	return startSeedWith(t, awgtest.Valid(16))
+}
+
+// startSeedWith — то же для сети с набором params.
+func startSeedWith(t *testing.T, params awgparams.Params) (addr string, psk []byte, seedPub wgkey.Public) {
+	t.Helper()
+	return startSeedPending(t, params, nil)
+}
+
+// startSeedPending — seed с идущим flag-day (pending анонсирован, но не применён).
+func startSeedPending(t *testing.T, params awgparams.Params, pending *state.PendingParams) (addr string, psk []byte, seedPub wgkey.Public) {
+	t.Helper()
 	seedPriv, seedPub := genKey(t)
-	params, err := awgparams.Generate()
-	if err != nil {
-		t.Fatalf("awgparams: %v", err)
-	}
 	psk = make([]byte, 32)
 	if _, err := rand.Read(psk); err != nil {
 		t.Fatalf("rand: %v", err)
@@ -48,6 +57,7 @@ func startSeed(t *testing.T) (addr string, psk []byte, seedPub wgkey.Public) {
 		NodeIP:      "100.64.0.1",
 		IsSeed:      true,
 		AwgParams:   params,
+		Pending:     pending,
 		Peers: []state.Peer{
 			{Label: "seed", PublicKey: seedPub.String(), NodeIP: "100.64.0.1", IsSeed: true, Endpoint: "1.2.3.4:51820"},
 		},
@@ -156,5 +166,76 @@ func TestBootstrapRejectsIdentityMismatch(t *testing.T) {
 	}
 	if resp.Error != "identity mismatch" {
 		t.Fatalf("want 'identity mismatch', got %q", resp.Error)
+	}
+}
+
+// Нода без поддержки защит (старый meshd: ParamsSchema не шлёт) в сеть с защитами не
+// допускается — она выбросила бы ключ заголовка и не связалась бы ни с кем. Отказ ДО
+// регистрации: в peer-list её нет, IP не выделен.
+func TestBootstrapRejectsOldJoinerIntoProtectedNetwork(t *testing.T) {
+	cases := map[string]struct {
+		params  awgparams.Params
+		pending *state.PendingParams
+	}{
+		"сеть с защитами": {awgtest.Protected(16), nil},
+		// Иначе старая нода войдёт посреди flag-day и застопорит его (её ack не совпадёт)
+		// — или, хуже, войдёт после commit'а.
+		"защиты в анонсе flag-day": {awgtest.Valid(16), &state.PendingParams{Version: 2, Params: awgtest.Protected(16)}},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			addr, psk, seedPub := startSeedPending(t, c.params, c.pending)
+			cPriv, cPub := genKey(t)
+			resp, err := Join(addr, psk, cPriv, cPub, seedPub[:], proto.HelloRequest{
+				Version: proto.ProtoVersion, Label: "old", PublicKey: cPub.String(),
+			})
+			if err == nil && resp.Status == "ok" {
+				t.Fatalf("старый клиент принят: %+v", resp)
+			}
+			if resp != nil && resp.YourIP != "" {
+				t.Fatalf("старому клиенту выдан IP %s", resp.YourIP)
+			}
+			// Отказ ДО регистрации: первый IP свободен для следующего (нового) клиента.
+			nPriv, nPub := genKey(t)
+			resp, err = Join(addr, psk, nPriv, nPub, seedPub[:], proto.HelloRequest{
+				Version: proto.ProtoVersion, Label: "new", PublicKey: nPub.String(),
+				ParamsSchema: awgparams.SupportedSchema,
+			})
+			if err != nil || resp.Status != "ok" {
+				t.Fatalf("новый клиент: resp=%+v err=%v", resp, err)
+			}
+			if resp.YourIP != "100.64.0.2" {
+				t.Fatalf("новому выдан %s, want 100.64.0.2: старый успел зарегистрироваться", resp.YourIP)
+			}
+		})
+	}
+}
+
+// Старый клиент (без схемы) в легаси-сеть входит как раньше — смешанный mesh на раскатке.
+func TestBootstrapOldJoinerIntoLegacyNetwork(t *testing.T) {
+	addr, psk, seedPub := startSeedWith(t, awgtest.Valid(16))
+	cPriv, cPub := genKey(t)
+	resp, err := Join(addr, psk, cPriv, cPub, seedPub[:], proto.HelloRequest{
+		Version: proto.ProtoVersion, Label: "old", PublicKey: cPub.String(),
+	})
+	if err != nil || resp.Status != "ok" {
+		t.Fatalf("старый клиент не принят в легаси-сеть: resp=%+v err=%v", resp, err)
+	}
+}
+
+// Клиент, понимающий защиты, в такую сеть входит и получает набор целиком.
+func TestBootstrapProtectedJoin(t *testing.T) {
+	prot := awgtest.Protected(16)
+	addr, psk, seedPub := startSeedWith(t, prot)
+	cPriv, cPub := genKey(t)
+	resp, err := Join(addr, psk, cPriv, cPub, seedPub[:], proto.HelloRequest{
+		Version: proto.ProtoVersion, Label: "new", PublicKey: cPub.String(),
+		ParamsSchema: awgparams.SupportedSchema,
+	})
+	if err != nil || resp.Status != "ok" {
+		t.Fatalf("join: resp=%+v err=%v", resp, err)
+	}
+	if resp.AwgParams != prot {
+		t.Fatalf("набор пришёл не целиком: %+v", resp.AwgParams)
 	}
 }

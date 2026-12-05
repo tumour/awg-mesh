@@ -66,10 +66,16 @@ func TestAdoptPending_RejectsDeviceInvalid(t *testing.T) {
 					t.Fatalf("adopt=%v err=%v, want false + ErrPendingRejected", got, err)
 				}
 			})
+			// Commit той же версии с другим набором pull-канал отсекает раньше лимитов
+			// (набор обязан совпасть с анонсом) — молча; push seed'а авторитетен, он
+			// проверяет лимиты и обязан сообщить отказ.
 			t.Run(name+"/commit-over-announce", func(t *testing.T) {
-				got, err := AdoptPending(4, pend(5, time.Time{}, base), pend(5, at, bad))
+				if got, _ := AdoptPending(4, pend(5, time.Time{}, base), pend(5, at, bad)); got {
+					t.Fatal("pull: кривой commit принят")
+				}
+				got, err := AdoptPushedPending(4, pend(5, time.Time{}, base), pend(5, at, bad))
 				if got || !errors.Is(err, ErrPendingRejected) {
-					t.Fatalf("adopt=%v err=%v, want false + ErrPendingRejected", got, err)
+					t.Fatalf("push: adopt=%v err=%v, want false + ErrPendingRejected", got, err)
 				}
 			})
 		}

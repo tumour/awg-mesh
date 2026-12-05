@@ -9,6 +9,7 @@ package wg
 import (
 	"encoding/base64"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/amnezia-vpn/amneziawg-go/v3/conn"
@@ -209,7 +210,30 @@ func NetParamsUAPI(p awgparams.Params) string {
 	for i, h := range [4]awgparams.HeaderRange{p.H1, p.H2, p.H3, p.H4} {
 		fmt.Fprintf(&sb, "h%d=%d-%d\n", i+1, h.Min, h.Max)
 	}
+	// Защиты AWG 3 — тоже всегда, выключенная = явный сброс: IpcSet начинает с текущих
+	// значений device, и пропущенный ключ оставил бы прежний (flip «защиты → без защит»
+	// не выключил бы их). Нулевой ключ библиотека понимает как «выключено».
+	key := p.HeaderKey
+	if key == "" {
+		key = zeroHeaderKey
+	}
+	fmt.Fprintf(&sb, "header_protection_key=%s\nrandom_trailers=%t\n", key, p.RandomTrailers)
+	fmt.Fprintf(&sb, "content_padding_addition=%s\n", uintRangeUAPI(p.Padding))
+	fmt.Fprintf(&sb, "rekey_after_time=%s\n", uintRangeUAPI(p.RekeyAfter))
+	fmt.Fprintf(&sb, "keepalive_timeout=%s\n", uintRangeUAPI(p.Keepalive))
 	return sb.String()
+}
+
+// zeroHeaderKey — 32 нулевых байта hex: «шифрование заголовков выключено».
+var zeroHeaderKey = strings.Repeat("0", 64)
+
+// uintRangeUAPI — диапазон в формате библиотеки: "lo-hi" или "lo" при lo==hi
+// (ноль — «значение по умолчанию»).
+func uintRangeUAPI(r awgparams.UintRange) string {
+	if r.Min == r.Max {
+		return strconv.FormatUint(uint64(r.Min), 10)
+	}
+	return fmt.Sprintf("%d-%d", r.Min, r.Max)
 }
 
 // LocalObfUAPI — per-node CPS-пакеты I1-I5 в UAPI-формате (только непустые).

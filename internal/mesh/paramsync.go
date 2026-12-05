@@ -51,8 +51,11 @@ func ShouldAdoptPending(currentVersion uint64, local, remote *state.PendingParam
 	if remote.Version < local.Version {
 		return false // пришёл старее отложенного — отвергнуть
 	}
-	// Та же версия: принять ТОЛЬКО commit поверх локального анонса (announced→committed).
-	return local.ApplyAt.IsZero() && !remote.ApplyAt.IsZero()
+	// Та же версия: принять ТОЛЬКО commit поверх локального анонса (announced→committed)
+	// и только с тем же набором. Старая нода разносит набор той же версии без полей
+	// защит; прими мы её commit поверх настоящего анонса — флип применил бы набор без
+	// ключа заголовка, и нода потеряла бы связь со всеми.
+	return local.ApplyAt.IsZero() && !remote.ApplyAt.IsZero() && local.Params == remote.Params
 }
 
 // ErrPendingRejected — Pending новее нашего, но его набор device отвергнет (см. AdoptPending).
@@ -77,10 +80,69 @@ func AdoptPending(currentVersion uint64, local, remote *state.PendingParams) (bo
 	if !ShouldAdoptPending(currentVersion, local, remote) {
 		return false, nil
 	}
-	if err := awgparams.CheckDeviceLimits(remote.Params); err != nil {
-		return false, fmt.Errorf("%w: v%d: %w", ErrPendingRejected, remote.Version, err)
+	return deviceAccepts(remote)
+}
+
+// deviceAccepts — Pending, уже принятый по версии, обязан пройти лимиты device.
+func deviceAccepts(p *state.PendingParams) (bool, error) {
+	if err := awgparams.CheckDeviceLimits(p.Params); err != nil {
+		return false, fmt.Errorf("%w: v%d: %w", ErrPendingRejected, p.Version, err)
 	}
 	return true, nil
+}
+
+// AdoptPushedPending — приём Pending из push'а seed'а. Как AdoptPending, плюс одно:
+// push авторитетен, поэтому тот же номер версии с ДРУГИМ набором поверх локального
+// незакоммиченного анонса заменяет его. Так лечится нода, принявшая обрезанный набор
+// (по pull от старого пира или до своего апгрейда): иначе её ack никогда не совпадёт
+// по digest, и flag-day висит вечно. Закоммиченный локальный набор не трогаем — его
+// судьбу решает abort seed'а (переанонс новой версией), а не подмена под флипом.
+func AdoptPushedPending(currentVersion uint64, local, remote *state.PendingParams) (bool, error) {
+	if !replacesSameVersion(currentVersion, local, remote) {
+		return AdoptPending(currentVersion, local, remote)
+	}
+	return deviceAccepts(remote)
+}
+
+// replacesSameVersion — remote той же версии, что и локальный незакоммиченный анонс,
+// но с другим набором.
+func replacesSameVersion(currentVersion uint64, local, remote *state.PendingParams) bool {
+	return remote != nil && local != nil && remote.Version > currentVersion &&
+		remote.Version == local.Version && local.ApplyAt.IsZero() && remote.Params != local.Params
+}
+
+// RequiredSchema — схема params, которую обязана понимать нода, входящая в сеть сейчас:
+// максимум из применённого набора и анонсированного flag-day'я (войди старая нода посреди
+// flag-day к защитам — после флипа она не услышала бы никого).
+func RequiredSchema(s *state.State) int {
+	need := s.AwgParams.Schema()
+	if s.Pending != nil && s.Pending.Version > s.ParamsVersion {
+		need = max(need, s.Pending.Params.Schema())
+	}
+	return need
+}
+
+// ErrSchemaTooOld — joiner не понимает params сети (meshd без поддержки защит).
+var ErrSchemaTooOld = errors.New("meshd на ноде не поддерживает params этой сети — обновите его")
+
+// AckMatches — подтвердила ли нода ИМЕННО набор p. digest — отпечаток набора, который
+// она держит (ParamAck.Digest). Пустой digest шлёт meshd без поддержки защит: он
+// выбрасывает незнакомые поля молча и подтверждает версию, а не набор, — такой ack
+// засчитывается только для набора, который он применит так же (LegacyCompatible).
+func AckMatches(digest string, p awgparams.Params) bool {
+	if digest == "" {
+		return p.LegacyCompatible()
+	}
+	return digest == awgparams.Digest(p)
+}
+
+// HeldDigest — digest набора той версии, о которой нода отчитывается announce-ack'ом
+// (AnnounceAckVersion): принятого Pending, если он новее применённого, иначе применённого.
+func HeldDigest(s *state.State) string {
+	if s.Pending != nil && s.Pending.Version > s.ParamsVersion {
+		return awgparams.Digest(s.Pending.Params)
+	}
+	return awgparams.Digest(s.AwgParams)
 }
 
 // PendingDue сообщает, наступил ли момент применить Pending. ApplyAt с нулевым

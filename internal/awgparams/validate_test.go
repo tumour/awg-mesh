@@ -127,22 +127,26 @@ func TestValidate_AcceptsSAtUint16Max(t *testing.T) {
 	}
 }
 
-// Нулевые Jc/Jmin/Jmax: v3 их принимает («junk выключен»), но предыдущая линейка
-// amneziawg-go (0.2.x) отвергает jc/jmin/jmax <= 0. Пока в mesh могут жить ноды на
-// старой библиотеке, такой набор уронит у них ApplyParams/Configure → Validate строже
-// обеих версий: J >= 1.
-func TestValidate_RejectsZeroJunk(t *testing.T) {
-	for name, mut := range map[string]func(*Params){
-		"Jc=0":        func(p *Params) { p.Jc = 0 },
-		"Jmin=0":      func(p *Params) { p.Jmin = 0 },
-		"Jmin=Jmax=0": func(p *Params) { p.Jmin, p.Jmax = 0, 0 },
-		"all-zero":    func(p *Params) { p.Jc, p.Jmin, p.Jmax = 0, 0, 0 },
+// Junk выключен (Jc=0) — законно: v3 так понимает «без junk». Раньше Validate это
+// запрещал из-за нод на библиотеке 0.2.x (она jc=0 отвергает); теперь такой набор —
+// не легаси (LegacyCompatible=false), и flag-day не коммитится, пока все ноды не
+// подтвердят его digest, то есть не обновятся. Jc > 0 с нулевым размером — опечатка.
+func TestValidate_ZeroJunk(t *testing.T) {
+	for name, c := range map[string]struct {
+		mut func(*Params)
+		ok  bool
+	}{
+		"Jc=0":             {func(p *Params) { p.Jc = 0 }, true},
+		"all-zero":         {func(p *Params) { p.Jc, p.Jmin, p.Jmax = 0, 0, 0 }, true},
+		"Jc>0,Jmin=0":      {func(p *Params) { p.Jmin = 0 }, false},
+		"Jc>0,Jmin=Jmax=0": {func(p *Params) { p.Jmin, p.Jmax = 0, 0 }, false},
+		"Jc=0,Jmin<0":      {func(p *Params) { p.Jc, p.Jmin = 0, -1 }, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			p := validParams()
-			mut(&p)
-			if Validate(p) == nil {
-				t.Fatalf("%s должно отвергаться (старая библиотека не примет)", name)
+			c.mut(&p)
+			if err := Validate(p); (err == nil) != c.ok {
+				t.Fatalf("%s: Validate=%v, ждали ok=%v", name, err, c.ok)
 			}
 		})
 	}

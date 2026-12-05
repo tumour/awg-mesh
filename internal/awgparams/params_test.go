@@ -64,14 +64,8 @@ func TestGenerateWithinRecommendedRanges(t *testing.T) {
 		if err != nil {
 			t.Fatalf("generate: %v", err)
 		}
-		if p.Jc < 4 || p.Jc > 12 {
-			t.Fatalf("Jc out of range [4,12]: %d", p.Jc)
-		}
-		if p.Jmin < 40 || p.Jmin > 80 {
-			t.Fatalf("Jmin out of range [40,80]: %d", p.Jmin)
-		}
-		if p.Jmax <= p.Jmin || p.Jmax > p.Jmin+250 {
-			t.Fatalf("Jmax must be in (Jmin,Jmin+250]: jmin=%d jmax=%d", p.Jmin, p.Jmax)
+		if p.Jc != 0 || p.Jmin != 0 || p.Jmax != 0 {
+			t.Fatalf("junk должен быть выключен: Jc=%d Jmin=%d Jmax=%d", p.Jc, p.Jmin, p.Jmax)
 		}
 		if p.S1 < 15 || p.S1 > 150 {
 			t.Fatalf("S1 out of range [15,150]: %d", p.S1)
@@ -79,11 +73,12 @@ func TestGenerateWithinRecommendedRanges(t *testing.T) {
 		if p.S2 < 15 || p.S2 > 150 {
 			t.Fatalf("S2 out of range [15,150]: %d", p.S2)
 		}
-		if p.S3 < 8 || p.S3 > 55 {
-			t.Fatalf("S3 out of range [8,55]: %d", p.S3)
+		// header protection требует S1-S4 >= 12.
+		if p.S3 < 12 || p.S3 > 55 {
+			t.Fatalf("S3 out of range [12,55]: %d", p.S3)
 		}
-		if p.S4 < 4 || p.S4 > 27 {
-			t.Fatalf("S4 out of range [4,27]: %d", p.S4)
+		if p.S4 < 12 || p.S4 > 27 {
+			t.Fatalf("S4 out of range [12,27]: %d", p.S4)
 		}
 		// H1-H4 — валидные непересекающиеся диапазоны в safe-half.
 		if !validHeaderRanges([4]HeaderRange{p.H1, p.H2, p.H3, p.H4}) {

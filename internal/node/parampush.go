@@ -7,11 +7,12 @@ import (
 	"time"
 
 	"github.com/tumour/awg-mesh/internal/gossip"
+	"github.com/tumour/awg-mesh/internal/mesh"
 	"github.com/tumour/awg-mesh/internal/state"
 )
 
 // paramPusher (seed-only) активно раздаёт текущий flag-day Pending каждой ноде и
-// собирает её ack (announce/commit-версии) ПРЯМО из ответа — на смену пассивному
+// собирает её ack (announce/commit-версии + digest набора) ПРЯМО из ответа — на смену пассивному
 // gossip-pull управляющих сообщений (он давал livelock и изоляцию медленной ноды на
 // старом наборе). По свежесобранным
 // ack'ам на том же тике прогоняются доменные гейты: commit (назначить ApplyAt, когда
@@ -30,6 +31,7 @@ type paramPusher struct {
 	log         *slog.Logger
 	acks        map[string]uint64
 	commitAcks  map[string]uint64
+	mismatched  map[string]uint64 // пир → версия, о несовпавшем ack которой уже предупредили
 }
 
 // newSeedParamPusher собирает боевой pusher: реальный транспорт (gossip.PushParams по
@@ -73,6 +75,13 @@ func (p *paramPusher) tick(ctx context.Context, now time.Time) {
 			p.log.Debug("param-push pending", "peer", peer.Label, "err", err)
 			continue // нода не подтвердила — ретрай на следующем тике
 		}
+		if !mesh.AckMatches(ack.Digest, st.Pending.Params) {
+			// Ack по версии без набора не в счёт: нода без поддержки защит (или с обрезанным
+			// набором) после флипа не услышит никого. Flag-day ждёт её апгрейда; push уже
+			// отправил ей настоящий набор — после апгрейда ack сойдётся сам.
+			p.warnMismatch(peer, st.Pending.Version, ack.Digest)
+			continue
+		}
 		bumpVersion(p.acks, peer.PublicKey, ack.Announce)
 		bumpVersion(p.commitAcks, peer.PublicKey, ack.Commit)
 	}
@@ -81,6 +90,23 @@ func (p *paramPusher) tick(ctx context.Context, now time.Time) {
 	// commit — когда все подтвердили АНОНС; abort — когда к дедлайну не все держат ApplyAt.
 	commitIfAllAcked(p.store, p.acks, p.selfPub, p.grace, p.log)
 	abortIfStuck(p.store, p.commitAcks, p.selfPub, p.abortMargin, now, p.log)
+}
+
+// warnMismatch пишет в лог один раз на пира и версию: оператору нужно знать, почему
+// flag-day не коммитится, но не каждый тик.
+func (p *paramPusher) warnMismatch(peer state.Peer, version uint64, digest string) {
+	if p.mismatched == nil {
+		p.mismatched = map[string]uint64{}
+	}
+	if p.mismatched[peer.PublicKey] == version {
+		return
+	}
+	p.mismatched[peer.PublicKey] = version
+	reason := "нода держит другой набор этой версии"
+	if digest == "" {
+		reason = "meshd на ноде не поддерживает этот набор (защиты AWG 3) — обновите его"
+	}
+	p.log.Warn("flag-day: ack не засчитан", "peer", peer.Label, "version", version, "reason", reason)
 }
 
 // runParamPush (seed-only) тикает paramPusher.tick до отмены ctx.
