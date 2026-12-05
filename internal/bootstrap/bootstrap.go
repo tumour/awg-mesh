@@ -8,12 +8,14 @@ package bootstrap
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
 	"time"
 
 	"github.com/flynn/noise"
+	"github.com/tumour/awg-mesh/internal/awgparams"
 	"github.com/tumour/awg-mesh/internal/handshake"
 	"github.com/tumour/awg-mesh/internal/mesh"
 	"github.com/tumour/awg-mesh/internal/proto"
@@ -242,6 +244,12 @@ func handleConn(
 	// join или gossip-merge не потеряют запись и не выдадут дубликат IP.
 	var reg mesh.Registration
 	snap, err := store.Update(func(s *state.State) error {
+		// Проверка схемы — под тем же локом, что и регистрация: старая нода не попадает в
+		// peer-list (и не занимает IP) сети, params которой выбросит. Старый meshd поля
+		// схемы не шлёт (0) — он понимает легаси-набор.
+		if max(req.ParamsSchema, awgparams.SchemaLegacy) < mesh.RequiredSchema(s) {
+			return mesh.ErrSchemaTooOld
+		}
 		r, err := mesh.RegisterPeer(s, mesh.JoinRequest{
 			Label:     req.Label,
 			PublicKey: req.PublicKey,
@@ -256,6 +264,11 @@ func handleConn(
 		}
 		return nil
 	})
+	if errors.Is(err, mesh.ErrSchemaTooOld) {
+		clog.Warn("join rejected: joiner too old", "label", req.Label, "schema", req.ParamsSchema)
+		respondErr(conn, csServerToClient, err.Error())
+		return false
+	}
 	if err != nil {
 		// Полную причину — только в наш лог; клиенту generic (не сливаем
 		// внутренние строки ошибок в открытый канал).

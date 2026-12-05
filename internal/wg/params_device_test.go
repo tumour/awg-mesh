@@ -3,6 +3,7 @@ package wg
 import (
 	"fmt"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -19,13 +20,15 @@ import (
 func netParamsFromUAPI(t testing.TB, uapi string) map[string]string {
 	t.Helper()
 	out := map[string]string{}
-	for _, k := range []string{"jc", "jmin", "jmax", "s1", "s2", "s3", "s4", "h1", "h2", "h3", "h4"} {
+	for _, k := range []string{"jc", "jmin", "jmax", "s1", "s2", "s3", "s4", "h1", "h2", "h3", "h4",
+		"random_trailers", "content_padding_addition", "rekey_after_time", "keepalive_timeout"} {
 		v, ok := uapiValue(uapi, k)
 		if !ok {
 			v = "0"
 		}
 		out[k] = v
 	}
+	out["header_protection_key"], _ = uapiValue(uapi, "header_protection_key") // нулевой не печатается
 	return out
 }
 
@@ -37,10 +40,21 @@ func expectedNetParams(p awgparams.Params) map[string]string {
 		}
 		return fmt.Sprintf("%d-%d", r.Min, r.Max)
 	}
+	r := func(u awgparams.UintRange) string { return h(awgparams.HeaderRange(u)) }
+	key := strings.ToLower(p.HeaderKey)
+	if key == strings.Repeat("0", 64) {
+		key = "" // нулевой ключ = защита выключена, device его не печатает
+	}
+	trailers := "0"
+	if p.RandomTrailers {
+		trailers = "1"
+	}
 	return map[string]string{
 		"jc": strconv.Itoa(p.Jc), "jmin": strconv.Itoa(p.Jmin), "jmax": strconv.Itoa(p.Jmax),
 		"s1": strconv.Itoa(p.S1), "s2": strconv.Itoa(p.S2), "s3": strconv.Itoa(p.S3), "s4": strconv.Itoa(p.S4),
 		"h1": h(p.H1), "h2": h(p.H2), "h3": h(p.H3), "h4": h(p.H4),
+		"header_protection_key": key, "random_trailers": trailers,
+		"content_padding_addition": r(p.Padding), "rekey_after_time": r(p.RekeyAfter), "keepalive_timeout": r(p.Keepalive),
 	}
 }
 
@@ -158,7 +172,9 @@ func TestValidatedBoundaryParamsAcceptedByDevice(t *testing.T) {
 func FuzzDeviceLimitsMatchDevice(f *testing.F) {
 	seed := func(p awgparams.Params) {
 		f.Add(p.Jc, p.Jmin, p.Jmax, p.S1, p.S2, p.S3, p.S4,
-			p.H1.Min, p.H1.Max, p.H2.Min, p.H2.Max, p.H3.Min, p.H3.Max, p.H4.Min, p.H4.Max)
+			p.H1.Min, p.H1.Max, p.H2.Min, p.H2.Max, p.H3.Min, p.H3.Max, p.H4.Min, p.H4.Max,
+			p.HeaderKey, p.RandomTrailers, p.Padding.Min, p.Padding.Max,
+			p.RekeyAfter.Min, p.RekeyAfter.Max, p.Keepalive.Min, p.Keepalive.Max)
 	}
 	for i := 0; i < 4; i++ {
 		p, err := awgparams.Generate()
@@ -173,7 +189,7 @@ func FuzzDeviceLimitsMatchDevice(f *testing.F) {
 		p.Jmin, p.Jmax = 9, 8
 		seed(p)
 	}
-	for _, base := range []awgparams.Params{awgtest.Valid(16), awgtest.Legacy()} {
+	for _, base := range []awgparams.Params{awgtest.Valid(16), awgtest.Legacy(), awgtest.Protected(16)} {
 		seed(base)
 		for _, p := range awgtest.DeviceInvalid(base) {
 			seed(p)
@@ -186,11 +202,24 @@ func FuzzDeviceLimitsMatchDevice(f *testing.F) {
 	big.Jc = 1 << 33 // за пределами uint32 (на 64-бит)
 	seed(big)
 	f.Fuzz(func(t *testing.T, jc, jmin, jmax, s1, s2, s3, s4 int,
-		h1a, h1b, h2a, h2b, h3a, h3b, h4a, h4b uint32) {
+		h1a, h1b, h2a, h2b, h3a, h3b, h4a, h4b uint32,
+		key string, trailers bool, padA, padB, rekeyA, rekeyB, kaA, kaB uint32) {
 		p := awgparams.Params{
 			Jc: jc, Jmin: jmin, Jmax: jmax, S1: s1, S2: s2, S3: s3, S4: s4,
 			H1: awgparams.HeaderRange{Min: h1a, Max: h1b}, H2: awgparams.HeaderRange{Min: h2a, Max: h2b},
 			H3: awgparams.HeaderRange{Min: h3a, Max: h3b}, H4: awgparams.HeaderRange{Min: h4a, Max: h4b},
+			HeaderKey: key, RandomTrailers: trailers,
+			Padding:    awgparams.UintRange{Min: padA, Max: padB},
+			RekeyAfter: awgparams.UintRange{Min: rekeyA, Max: rekeyB},
+			Keepalive:  awgparams.UintRange{Min: kaA, Max: kaB},
+		}
+		// Ключ с переводом строки вписал бы в UAPI посторонние строки (инъекция: device
+		// примет «00…\nreplace_peers=true» как два ключа) — отказ обязателен, строже device.
+		if strings.ContainsAny(key, "\n=") {
+			if awgparams.CheckDeviceLimits(p) == nil {
+				t.Fatalf("CheckDeviceLimits пропустил ключ-инъекцию %q", key)
+			}
+			return
 		}
 		ctun := tuntest.NewChannelTUN()
 		dev := device.NewDevice(ctun.TUN(), conn.NewDefaultBind(), device.NewLogger(device.LogLevelSilent, ""))

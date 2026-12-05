@@ -20,7 +20,7 @@ import (
 //
 //   - obf-обход (--sni): seed бампит политику, применяет свой I1 и active-push'ем
 //     раздаёт per-node I1 всем. I1 не рвёт туннель → применяется сразу, без flip;
-//   - сетевые params (--s1..--s4/--jc/--jmin/--jmax/--h1..--h4 или --regenerate):
+//   - сетевые params (--s1..--s4/--jc/--jmin/--jmax/--h1..--h4, --protect или --regenerate):
 //     рвут туннель → confirm-then-flip. Кладём новый набор в Pending БЕЗ ApplyAt и
 //     раздаём; момент flip seed назначит сам, когда ВСЕ подтвердят приём (так flip не
 //     стартует, пока кто-то не получил, и ни одна нода не теряется).
@@ -33,6 +33,7 @@ func cmdSetParams(args []string) error {
 	stateFlag := fs.String("state-file", state.DefaultPath, "path to state file")
 	sni := fs.String("sni", "", "обход DPI: домен для per-node I1 (QUIC-мимик); seed раздаёт всем нодам")
 	rawI1 := fs.String("i1", "", "обход DPI: сырой I1-spec (CPS: <b 0x..><r N>...), раздаётся всем нодам как есть; взаимоисключим с --sni")
+	protectFlag := fs.String("protect", "", "защиты AWG 3 (шифрование заголовков, хвосты, добавка, разброс таймеров, без junk): on — включить (новый ключ), off — снять")
 	regenerate := fs.Bool("regenerate", false, "сгенерировать свежий случайный набор сетевых params (ротация всего)")
 	s1 := fs.Int("s1", 0, "S1: padding handshake-init")
 	s2 := fs.Int("s2", 0, "S2: padding handshake-response")
@@ -46,6 +47,10 @@ func cmdSetParams(args []string) error {
 	h3 := fs.String("h3", "", "H3 magic-header: число или диапазон min-max")
 	h4 := fs.String("h4", "", "H4 magic-header: число или диапазон min-max")
 	fs.Parse(args)
+	protect, err := parseProtectMode(*protectFlag)
+	if err != nil {
+		return err
+	}
 
 	store := state.NewStore(*stateFlag)
 	s, err := store.Read()
@@ -88,14 +93,14 @@ func cmdSetParams(args []string) error {
 	if *regenerate && !ov.empty() {
 		return fmt.Errorf("--regenerate и явные поля params взаимоисключающи (regenerate задаёт весь набор сам)")
 	}
-	if !*regenerate && ov.empty() {
-		return fmt.Errorf("нечего менять: задайте --s1..--s4/--jc/--jmin/--jmax/--h1..--h4, либо --regenerate, либо --sni/--i1")
+	if !*regenerate && protect == protectKeep && ov.empty() {
+		return fmt.Errorf("нечего менять: задайте --s1..--s4/--jc/--jmin/--jmax/--h1..--h4, --protect, --regenerate или --sni/--i1")
 	}
 
 	var pending *state.PendingParams
 	if _, err := store.Update(func(st *state.State) error {
 		// Под локом, поверх свежих применённых params: незаданные поля сохраняем.
-		params, err := buildParams(st.AwgParams, *regenerate, ov)
+		params, err := buildParams(st.AwgParams, *regenerate, protect, ov)
 		if err != nil {
 			return err
 		}
@@ -215,17 +220,51 @@ func collectOverrides(set map[string]bool, f paramFlags) (paramOverrides, error)
 	return o, nil
 }
 
-// buildParams формирует новый набор: либо свежий случайный (--regenerate), либо
-// override'ы поверх текущих применённых params.
-func buildParams(current awgparams.Params, regenerate bool, ov paramOverrides) (awgparams.Params, error) {
+// protectMode — что сделать с защитами AWG 3 (--protect).
+type protectMode int
+
+const (
+	protectKeep protectMode = iota // флаг не задан: как в базовом наборе
+	protectOn
+	protectOff
+)
+
+func parseProtectMode(v string) (protectMode, error) {
+	switch v {
+	case "":
+		return protectKeep, nil
+	case "on":
+		return protectOn, nil
+	case "off":
+		return protectOff, nil
+	}
+	return protectKeep, fmt.Errorf("--protect %q: ждём on или off", v)
+}
+
+// buildParams формирует новый набор: база — текущие применённые params или свежий
+// случайный (--regenerate, уже с защитами), поверх — --protect, поверх — явные поля
+// (так оператор может включить защиты и задать свой S4 одной командой; итог всё равно
+// проходит Validate).
+func buildParams(current awgparams.Params, regenerate bool, protect protectMode, ov paramOverrides) (awgparams.Params, error) {
+	base := current
 	if regenerate {
 		p, err := awgparams.Generate()
 		if err != nil {
 			return awgparams.Params{}, fmt.Errorf("generate params: %w", err)
 		}
-		return p, nil
+		base = p
 	}
-	return ov.apply(current), nil
+	var err error
+	switch protect {
+	case protectOn:
+		base, err = awgparams.Protect(base)
+	case protectOff:
+		base, err = awgparams.Unprotect(base)
+	}
+	if err != nil {
+		return awgparams.Params{}, fmt.Errorf("--protect: %w", err)
+	}
+	return ov.apply(base), nil
 }
 
 // parseHeaderRange разбирает H-диапазон из CLI: "min-max" → {min,max}, "n" → {n,n}.

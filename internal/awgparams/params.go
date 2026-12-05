@@ -81,6 +81,15 @@ type Params struct {
 	H2   HeaderRange `json:"h2"`
 	H3   HeaderRange `json:"h3"`
 	H4   HeaderRange `json:"h4"`
+
+	// Защиты AWG 3 (amneziawg-go v3, см. protect.go). Нулевое значение = выключено;
+	// omitzero держит JSON набора без защит байт-в-байт прежним: его digest и ack
+	// старых нод сравниваются с ним.
+	HeaderKey      string    `json:"header_key,omitzero"`
+	RandomTrailers bool      `json:"random_trailers,omitzero"`
+	Padding        UintRange `json:"content_padding,omitzero"`
+	RekeyAfter     UintRange `json:"rekey_after,omitzero"`
+	Keepalive      UintRange `json:"keepalive_timeout,omitzero"`
 }
 
 // LocalObf — ПО-НОДНЫЕ initiator-local CPS-пакеты I1-I5 (obf-chain spec в
@@ -144,8 +153,8 @@ const (
 // validPadding — S-значение, которое device примет: [0, maxPadding].
 func validPadding(s int) bool { return s >= 0 && s <= maxPadding }
 
-// Generate возвращает СЕТЕВЫЕ Params со случайными AWG-2.0-значениями из
-// рекомендованных диапазонов. Зовётся один раз на `meshd init`, затем раздаётся.
+// Generate возвращает СЕТЕВЫЕ Params для новой сети (`meshd init`): случайные
+// AWG-2.0-значения из рекомендованных диапазонов плюс все защиты AWG 3 (Protect).
 //
 // Жёсткие констрейнты amneziawg-go (нарушение → IpcErrorInvalid на IpcSet →
 // device.Configure падает → нода не поднимает awg0; а params общие на весь mesh,
@@ -153,19 +162,10 @@ func validPadding(s int) bool { return s >= 0 && s <= maxPadding }
 //   - padded init и response обязаны различаться по размеру:
 //     wgInitMsgSize+S1 != wgResponseMsgSize+S2 (разница 56);
 //   - каждый H-диапазон в [5, safeHeaderMax], Min<=Max, и диапазоны H1-H4
-//     попарно НЕ пересекаются (иначе получатель не отличит message-type'ы).
+//     попарно НЕ пересекаются (иначе получатель не отличит message-type'ы);
+//   - ключ заголовков требует S1-S4 >= 12 (Protect поднимает).
 func Generate() (Params, error) {
-	jc, err := randIntRange(4, 12)
-	if err != nil {
-		return Params{}, err
-	}
-	jmin, err := randIntRange(40, 80)
-	if err != nil {
-		return Params{}, err
-	}
-	// Гарантируем Jmax > Jmin — иначе диапазон рандомизации junk-пакетов
-	// схлопывается в фиксированный размер, обфускация теряет смысл.
-	jmax, err := randIntRange(jmin+50, jmin+250)
+	jc, jmin, jmax, err := generateJunk()
 	if err != nil {
 		return Params{}, err
 	}
@@ -192,27 +192,50 @@ func Generate() (Params, error) {
 	if err != nil {
 		return Params{}, err
 	}
-
-	// H1-H4: непересекающиеся диапазоны. Ширина ~16-256; в пространстве 2^31
-	// коллизии астрономически редки, так что цикл «перегенери при пересечении»
-	// почти всегда проходит с первого раза.
-	var hs [4]HeaderRange
-	for {
-		for i := range hs {
-			if hs[i], err = randHeaderRange(); err != nil {
-				return Params{}, err
-			}
-		}
-		if validHeaderRanges(hs) {
-			break
-		}
+	hs, err := generateHeaderRanges()
+	if err != nil {
+		return Params{}, err
 	}
-
-	return Params{
+	return Protect(Params{
 		Jc: jc, Jmin: jmin, Jmax: jmax,
 		S1: s1, S2: s2, S3: s3, S4: s4,
 		H1: hs[0], H2: hs[1], H3: hs[2], H4: hs[3],
-	}, nil
+	})
+}
+
+// generateJunk — junk-пакеты из рекомендованных диапазонов (для набора без защит).
+func generateJunk() (jc, jmin, jmax int, err error) {
+	if jc, err = randIntRange(4, 12); err != nil {
+		return 0, 0, 0, err
+	}
+	if jmin, err = randIntRange(40, 80); err != nil {
+		return 0, 0, 0, err
+	}
+	// Jmax > Jmin — иначе диапазон рандомизации junk-пакетов схлопывается в
+	// фиксированный размер, обфускация теряет смысл.
+	if jmax, err = randIntRange(jmin+50, jmin+250); err != nil {
+		return 0, 0, 0, err
+	}
+	return jc, jmin, jmax, nil
+}
+
+// generateHeaderRanges — H1-H4: непересекающиеся диапазоны. Ширина ~16-256; в
+// пространстве 2^31 коллизии астрономически редки, так что цикл «перегенери при
+// пересечении» почти всегда проходит с первого раза.
+func generateHeaderRanges() ([4]HeaderRange, error) {
+	var hs [4]HeaderRange
+	for {
+		for i := range hs {
+			h, err := randHeaderRange()
+			if err != nil {
+				return hs, err
+			}
+			hs[i] = h
+		}
+		if validHeaderRanges(hs) {
+			return hs, nil
+		}
+	}
 }
 
 // Validate проверяет СЕТЕВЫЕ Params на жёсткие констрейнты amneziawg-go. Нарушение
@@ -222,12 +245,13 @@ func Generate() (Params, error) {
 //
 // Проверяется:
 //   - S1-S4 в [0, maxPadding]: device парсит их как uint16, больше → IpcSet отвергнут;
-//   - Jc/Jmin/Jmax >= 1 и Jmax >= Jmin (иначе диапазон junk пуст). Ноль новая
-//     библиотека трактует как «junk выключен», но линейка 0.2.x его отвергает —
-//     набор обязан подниматься на нодах обеих версий (смешанный mesh на раскатке);
+//   - junk: Jc=0 (выключен) или Jc/Jmin/Jmax >= 1 и Jmax >= Jmin. Jc=0 линейка
+//     amneziawg-go 0.2.x отвергает — такой набор не LegacyCompatible, и flag-day его
+//     не закоммитит, пока все ноды не подтвердят его digest'ом (см. mesh.AckMatches);
 //   - padded init и response различаются по размеру (wgInitMsgSize+S1 !=
 //     wgResponseMsgSize+S2) — иначе amneziawg не различит их длины;
-//   - H1-H4 валидны (Min in [5, safeHeaderMax], Min<=Max) и попарно не пересекаются.
+//   - H1-H4 валидны (Min in [5, safeHeaderMax], Min<=Max) и попарно не пересекаются;
+//   - защиты AWG 3 — validateProtection.
 //
 // Сверх жёсткого потолка uint16 S не ограничиваем: огромный S4 раздувает per-packet
 // padding и сжимает MTU (см. wg.TunMTU) — это операционный footgun, не крах Configure;
@@ -236,17 +260,30 @@ func Validate(p Params) error {
 	if !validPadding(p.S1) || !validPadding(p.S2) || !validPadding(p.S3) || !validPadding(p.S4) {
 		return fmt.Errorf("S1-S4 должны быть в [0, %d]: S1=%d S2=%d S3=%d S4=%d", maxPadding, p.S1, p.S2, p.S3, p.S4)
 	}
-	if p.Jc < 1 || p.Jmin < 1 || p.Jmax < 1 {
-		return fmt.Errorf("Jc/Jmin/Jmax должны быть >= 1: Jc=%d Jmin=%d Jmax=%d", p.Jc, p.Jmin, p.Jmax)
-	}
-	if p.Jmax < p.Jmin {
-		return fmt.Errorf("Jmax (%d) < Jmin (%d): диапазон junk-пакетов пуст", p.Jmax, p.Jmin)
+	if err := validateJunk(p); err != nil {
+		return err
 	}
 	if wgInitMsgSize+p.S1 == wgResponseMsgSize+p.S2 {
 		return fmt.Errorf("padded init (148+S1=%d) и response (92+S2=%d) совпали по размеру — amneziawg отвергнет: задай разные S1/S2", wgInitMsgSize+p.S1, wgResponseMsgSize+p.S2)
 	}
 	if !validHeaderRanges([4]HeaderRange{p.H1, p.H2, p.H3, p.H4}) {
 		return fmt.Errorf("H1-H4 должны быть в [5, %d], Min<=Max и попарно не пересекаться: H1=%v H2=%v H3=%v H4=%v", safeHeaderMax, p.H1, p.H2, p.H3, p.H4)
+	}
+	return validateProtection(p)
+}
+
+// validateJunk — junk выключен целиком (Jc=0: так шлёт набор с защитами, junk-пачка
+// перед рукопожатием и есть главный признак для DPI) или Jc/Jmin/Jmax >= 1 и
+// Jmax >= Jmin. Jc>0 с Jmin=0 — пустые junk-пакеты, смысла нет.
+func validateJunk(p Params) error {
+	if p.Jc < 0 || p.Jmin < 0 || p.Jmax < 0 {
+		return fmt.Errorf("Jc/Jmin/Jmax не могут быть отрицательными: Jc=%d Jmin=%d Jmax=%d", p.Jc, p.Jmin, p.Jmax)
+	}
+	if p.Jc > 0 && (p.Jmin < 1 || p.Jmax < 1) {
+		return fmt.Errorf("при Jc=%d Jmin/Jmax должны быть >= 1: Jmin=%d Jmax=%d", p.Jc, p.Jmin, p.Jmax)
+	}
+	if p.Jmax < p.Jmin {
+		return fmt.Errorf("Jmax (%d) < Jmin (%d): диапазон junk-пакетов пуст", p.Jmax, p.Jmin)
 	}
 	return nil
 }
@@ -256,7 +293,7 @@ const maxJunk = 1<<32 - 1
 
 // CheckDeviceLimits — РОВНО те правила, по которым amneziawg-go отвергает сетевые params
 // на IpcSet: S1-S4 в [0, 65535], Jc/Jmin/Jmax в [0, 2^32-1] и Jmin <= Jmax, каждый
-// H-диапазон Min <= Max, H1-H4 попарно не пересекаются.
+// H-диапазон Min <= Max, H1-H4 попарно не пересекаются, защиты — checkProtectionLimits.
 //
 // Это НЕ политика (политика — Validate, она строже и применяется к вводу оператора).
 // Зачем отдельно: device применяет набор не атомарно (H/S пишутся до отказа на jmin>jmax),
@@ -282,7 +319,7 @@ func CheckDeviceLimits(p Params) error {
 	if i, j, ok := firstOverlap(hs); ok {
 		return fmt.Errorf("H%d %v пересекается с H%d %v", i+1, hs[i], j+1, hs[j])
 	}
-	return nil
+	return checkProtectionLimits(p)
 }
 
 // validJunk — J-значение, которое device распарсит (uint32). int64 — чтобы сравнение

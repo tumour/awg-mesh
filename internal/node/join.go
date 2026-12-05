@@ -94,12 +94,7 @@ func Join(p JoinParams) (JoinResult, error) {
 		return JoinResult{}, fmt.Errorf("seed pubkey wrong size: %d", len(seedPub))
 	}
 
-	resp, err := bootstrap.Join(tok.SeedEndpoint, psk, priv, pub, seedPub, proto.HelloRequest{
-		Version:   proto.ProtoVersion,
-		Label:     p.Label,
-		PublicKey: pub.String(),
-		Endpoint:  p.PublicEndpoint,
-	})
+	resp, err := bootstrap.Join(tok.SeedEndpoint, psk, priv, pub, seedPub, helloRequest(p, pub.String()))
 	if err != nil {
 		return JoinResult{}, err
 	}
@@ -166,4 +161,14 @@ func Join(p JoinParams) (JoinResult, error) {
 		PeersKnown:   len(peers),
 		StateFile:    p.StateFile,
 	}, nil
+}
+
+// helloRequest — запрос join'а. ParamsSchema объявляет, какие params эта сборка
+// понимает: seed сети с защитами по нему отличает её от meshd без их поддержки, которого
+// пускать нельзя (выбросит ключ заголовка и не услышит никого).
+func helloRequest(p JoinParams, pub string) proto.HelloRequest {
+	return proto.HelloRequest{
+		Version: proto.ProtoVersion, Label: p.Label, PublicKey: pub, Endpoint: p.PublicEndpoint,
+		ParamsSchema: awgparams.SupportedSchema,
+	}
 }

@@ -111,10 +111,17 @@ func TestTunnel_NetParamMismatchBreaksTraffic(t *testing.T) {
 		"H1": func(p *awgparams.Params) { p.H1 = shiftRange(p.H1) },
 		"H2": func(p *awgparams.Params) { p.H2 = shiftRange(p.H2) },
 		"H4": func(p *awgparams.Params) { p.H4 = shiftRange(p.H4) },
+		"HeaderKey": func(p *awgparams.Params) {
+			k, err := awgparams.NewHeaderKey()
+			if err != nil {
+				panic(err)
+			}
+			p.HeaderKey = k
+		},
 	}
 	for name, mut := range cases {
 		t.Run(name, func(t *testing.T) {
-			p := mustGenerate(t)
+			p := withJunk(mustGenerate(t))
 			other := p
 			mut(&other)
 			if err := awgparams.Validate(other); err != nil {
@@ -127,6 +134,15 @@ func TestTunnel_NetParamMismatchBreaksTraffic(t *testing.T) {
 			notDelivered(t, nat, pub) // датаграммы доходят до сокета и отбрасываются
 		})
 	}
+}
+
+// withJunk — набор с защитами плюс junk. Без туннеля (рассинхрон) до получателя доходят
+// только попытки рукопожатия; без junk это одна датаграмма в REKEY_TIMEOUT (5 с) —
+// notDelivered не наберёт minDroppedDatagrams за upWithin. Junk ничего не меняет в
+// проверяемом (каждая мутация рвёт рукопожатие и с ним, и без него), только даёт объём.
+func withJunk(p awgparams.Params) awgparams.Params {
+	p.Jc, p.Jmin, p.Jmax = 8, 50, 150
+	return p
 }
 
 // shiftRange сдвигает H-диапазон далеко вверх (не пересекаясь с исходным).
@@ -143,7 +159,8 @@ func shiftRange(h awgparams.HeaderRange) awgparams.HeaderRange {
 // только S4 (как типичный flip оператора) и полностью новый набор (S+H).
 func TestTunnel_FlagDayFlipLive(t *testing.T) {
 	cases := map[string]func(p awgparams.Params) awgparams.Params{
-		"only-S4": func(p awgparams.Params) awgparams.Params { p.S4 = p.S4%20 + 7; return p },
+		// S4 >= 12: набор с ключом заголовков меньше не допускает.
+		"only-S4": func(p awgparams.Params) awgparams.Params { p.S4 = p.S4%15 + 12; return p },
 		"full-new": func(p awgparams.Params) awgparams.Params {
 			for {
 				n, err := awgparams.Generate()

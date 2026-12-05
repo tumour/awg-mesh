@@ -29,6 +29,9 @@ type HelloRequest struct {
 	// handshake. Пусто = нода за NAT, initiator-only. Поле опционально:
 	// старые клиенты его не шлют, ProtoVersion не меняется.
 	Endpoint string `json:"endpoint,omitempty"`
+	// ParamsSchema — какую схему params понимает клиент (awgparams.SupportedSchema).
+	// Старые клиенты не шлют (0 = легаси); seed сети с защитами им отказывает.
+	ParamsSchema int `json:"params_schema,omitempty"`
 }
 
 // HelloResponse — ответ seed'а с допуском и параметрами mesh-сети.

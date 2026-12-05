@@ -33,13 +33,15 @@ type ParamPush struct {
 	Pending *state.PendingParams `json:"pending"`
 }
 
-// ParamAck — ответ ноды на ParamPush: версии, которые она держит. Announce — высшая,
+// ParamAck — ответ ноды на ParamPush: версии, которые она держит, и Digest набора
+// announce-версии (mesh.HeldDigest; пуст у meshd без защит — см. mesh.AckMatches). Announce — высшая,
 // чей АНОНС нода видела; Commit — высшая, для которой держит COMMITTED ApplyAt (анонс
 // не считается committed). Расхождение этих двух и есть защита от strand'а медленной
 // ноды: seed коммитит ApplyAt по announce-ack, «вооружает» flip по commit-ack.
 type ParamAck struct {
 	Announce uint64 `json:"announce"`
 	Commit   uint64 `json:"commit"`
+	Digest   string `json:"digest,omitempty"`
 }
 
 // PushParams активно отправляет ноде на meshIP:port текущий Pending и возвращает её
@@ -70,8 +72,8 @@ func PushParams(ctx context.Context, hc *http.Client, meshIP string, port int, p
 	return ack, nil
 }
 
-// handleParams принимает seed-push Pending, адоптит его монотонно (mesh.AdoptPending —
-// тот же домен, что и при пассивном pull) и отвечает 200 со своим ack (в т.ч. на
+// handleParams принимает seed-push Pending (mesh.AdoptPushedPending: монотонно, как при
+// пассивном pull, плюс замена обрезанного анонса той же версии) и отвечает 200 со своим ack (в т.ч. на
 // идемпотентный повтор: seed обязан получить подтверждение, иначе flag-day зависнет).
 // Исключение — набор, который device отвергнет: 422 без ack и без записи в state (seed
 // не закоммитит flag-day, mesh останется на старом наборе; принятый кривой набор положил
@@ -103,7 +105,7 @@ func (s *Server) handleParams(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	updated, err := s.store.Update(func(st *state.State) error {
-		adopt, err := mesh.AdoptPending(st.ParamsVersion, st.Pending, push.Pending)
+		adopt, err := mesh.AdoptPushedPending(st.ParamsVersion, st.Pending, push.Pending)
 		if err != nil {
 			return err
 		}
@@ -128,6 +130,7 @@ func (s *Server) handleParams(w http.ResponseWriter, r *http.Request) {
 	ack := ParamAck{
 		Announce: mesh.AnnounceAckVersion(updated),
 		Commit:   mesh.CommitAckVersion(updated),
+		Digest:   mesh.HeldDigest(updated),
 	}
 	w.Header().Set("Content-Type", "application/json")
 	if err := json.NewEncoder(w).Encode(ack); err != nil {
