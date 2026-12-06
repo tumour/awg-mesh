@@ -1,6 +1,7 @@
 package wg
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
@@ -28,13 +29,14 @@ import (
 
 // tnode — одна тестовая нода.
 type tnode struct {
-	name string
-	ip   netip.Addr
-	priv wgkey.Private
-	dev  *Device
-	ctun *tuntest.ChannelTUN
-	rx   chan []byte   // пакеты, которые device отдал «в ОС» (дренаж Inbound)
-	wire *atomic.Int64 // сколько UDP-датаграмм РЕАЛЬНО пришло на сокет ноды
+	name  string
+	ip    netip.Addr
+	priv  wgkey.Private
+	dev   *Device
+	ctun  *tuntest.ChannelTUN
+	rx    chan []byte             // пакеты, которые device отдал «в ОС» (дренаж Inbound)
+	wire  *atomic.Int64           // сколько UDP-датаграмм РЕАЛЬНО пришло на сокет ноды
+	first *atomic.Pointer[[]byte] // первая пришедшая датаграмма (что реально ушло в провод)
 }
 
 // newTNode создаёт ноду с mesh-IP ip. Inbound у ChannelTUN небуферизован: без
@@ -47,12 +49,13 @@ func newTNode(t testing.TB, name, ip string) *tnode {
 	}
 	ctun := tuntest.NewChannelTUN()
 	wire := new(atomic.Int64)
-	bind := countingBind{Bind: conn.NewDefaultBind(), rx: wire}
+	first := new(atomic.Pointer[[]byte])
+	bind := countingBind{Bind: conn.NewDefaultBind(), rx: wire, first: first}
 	dev := &Device{
 		dev:  device.NewDevice(ctun.TUN(), bind, device.NewLogger(device.LogLevelSilent, "")),
 		name: name,
 	}
-	n := &tnode{name: name, ip: netip.MustParseAddr(ip), priv: priv, dev: dev, ctun: ctun, rx: make(chan []byte, 4096), wire: wire}
+	n := &tnode{name: name, ip: netip.MustParseAddr(ip), priv: priv, dev: dev, ctun: ctun, rx: make(chan []byte, 4096), wire: wire, first: first}
 	stop := make(chan struct{})
 	go n.drain(stop)
 	t.Cleanup(func() {
@@ -91,9 +94,9 @@ func (n *tnode) asPeer(t testing.TB, withEndpoint bool) state.Peer {
 }
 
 // configureUp — Configure + Up. Ошибка Configure — фатальна для теста.
-func (n *tnode) configureUp(t testing.TB, p awgparams.Params, lo awgparams.LocalObf, peers ...state.Peer) {
+func (n *tnode) configureUp(t testing.TB, w awgparams.Wire, lo awgparams.LocalObf, peers ...state.Peer) {
 	t.Helper()
-	if err := n.dev.Configure(n.priv, p, lo, peers, n.priv.Public()); err != nil {
+	if err := n.dev.Configure(n.priv, w, lo, peers, n.priv.Public()); err != nil {
 		t.Fatalf("%s: Configure: %v", n.name, err)
 	}
 	if err := n.dev.Up(); err != nil {
@@ -216,7 +219,8 @@ func withoutKeepalive(block string) string {
 // молча зеленеет, даже если отправитель вообще ничего не слал.
 type countingBind struct {
 	conn.Bind
-	rx *atomic.Int64
+	rx    *atomic.Int64
+	first *atomic.Pointer[[]byte]
 }
 
 func (b countingBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
@@ -225,6 +229,10 @@ func (b countingBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 	for i, fn := range fns {
 		wrapped[i] = func(packets [][]byte, sizes []int, eps []conn.Endpoint) (int, error) {
 			n, err := fn(packets, sizes, eps)
+			if n > 0 && b.first.Load() == nil {
+				d := bytes.Clone(packets[0][:sizes[0]])
+				b.first.CompareAndSwap(nil, &d)
+			}
 			b.rx.Add(int64(n))
 			return n, err
 		}
@@ -307,12 +315,12 @@ func ipv4Checksum(h []byte) uint16 {
 
 // natPair поднимает типовую связку mesh: nat — нода за NAT (без endpoint, initiator-only),
 // pub — нода с public-endpoint. Сетевые params общие, I1 у каждой свой.
-func natPair(t testing.TB, p awgparams.Params, natObf, pubObf awgparams.LocalObf) (nat, pub *tnode) {
+func natPair(t testing.TB, w awgparams.Wire, natObf, pubObf awgparams.LocalObf) (nat, pub *tnode) {
 	t.Helper()
 	nat = newTNode(t, "nat", "100.64.0.10")
 	pub = newTNode(t, "pub", "100.64.0.11")
-	pub.configureUp(t, p, pubObf, nat.asPeer(t, false))
-	nat.configureUp(t, p, natObf, pub.asPeer(t, true))
+	pub.configureUp(t, w, pubObf, nat.asPeer(t, false))
+	nat.configureUp(t, w, natObf, pub.asPeer(t, true))
 	return nat, pub
 }
 
@@ -324,4 +332,47 @@ func mustGenerate(t testing.TB) awgparams.Params {
 		t.Fatal(err)
 	}
 	return p
+}
+
+// lastHandshake — время последнего handshake'а единственного пира ноды (нулевое — не было).
+// Проверка по состоянию device, а не «не пришло за N мс».
+func lastHandshake(t testing.TB, n *tnode) time.Time {
+	t.Helper()
+	stats, err := n.dev.PeerStats()
+	if err != nil {
+		t.Fatalf("%s: PeerStats: %v", n.name, err)
+	}
+	if len(stats) != 1 {
+		t.Fatalf("%s: %d пиров, want 1", n.name, len(stats))
+	}
+	return stats[0].LastHandshake
+}
+
+// handshakeRejected доказывает, что from→to туннель НЕ устанавливается, по состоянию
+// device: ждём, пока до сокета to дойдут две попытки рукопожатия (вторая уходит, только
+// если на первую за REKEY_TIMEOUT не пришёл ответ), и проверяем, что handshake'а нет ни
+// у одной стороны и ни один пакет не доставлен. Без junk (jc=0) датаграмм мало — счёт
+// «N отброшенных за таймаут» тут не годится.
+func handshakeRejected(t testing.TB, from, to *tnode) {
+	t.Helper()
+	token := randToken(t)
+	start := to.wire.Load()
+	deadline := time.Now().Add(2 * upWithin)
+	for i := 0; to.wire.Load()-start < 2; i++ {
+		if time.Now().After(deadline) {
+			t.Fatalf("%s→%s: до сокета дошло %d попыток из 2 — отказ не доказан",
+				from.name, to.name, to.wire.Load()-start)
+		}
+		if !from.send(to, fmt.Sprintf("%s#%d", token, i)) {
+			t.Fatalf("%s: TUN не принимает пакеты — device завис", from.name)
+		}
+		if to.waitPrefix(token, 100*time.Millisecond) {
+			t.Fatalf("%s→%s: пакет доставлен, хотя должен быть отброшен", from.name, to.name)
+		}
+	}
+	for _, n := range []*tnode{from, to} {
+		if hs := lastHandshake(t, n); !hs.IsZero() {
+			t.Fatalf("%s: handshake состоялся (%v), хотя наборы разные", n.name, hs)
+		}
+	}
 }

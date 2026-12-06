@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -132,6 +133,27 @@ func TestBootstrapJoinReceivesTombstones(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("HelloResponse должен нести tombstones seed'а, got %+v", resp.Tombstones)
+	}
+}
+
+// 0.9.0 несовместима с прошлыми версиями по туннелю (защиты встроены): клиент старого
+// протокола получает внятный отказ при join, а не молча мёртвый туннель после него.
+func TestBootstrapRejectsPreviousProtoVersion(t *testing.T) {
+	addr, psk, seedPub := startSeed(t)
+	cPriv, cPub := genKey(t)
+	resp, err := Join(addr, psk, cPriv, cPub, seedPub[:], proto.HelloRequest{
+		Version:   1, // meshd 0.8.0 и старше
+		Label:     "old",
+		PublicKey: cPub.String(),
+	})
+	if err != nil {
+		t.Fatalf("Join transport: %v", err)
+	}
+	if resp.Status != "error" || resp.YourIP != "" {
+		t.Fatalf("старый клиент принят: status=%q ip=%q", resp.Status, resp.YourIP)
+	}
+	if !strings.Contains(resp.Error, "version") {
+		t.Fatalf("отказ без причины: %q", resp.Error)
 	}
 }
 

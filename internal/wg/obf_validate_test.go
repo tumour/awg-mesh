@@ -52,8 +52,8 @@ func TestApplyParamsAcceptedByDevice(t *testing.T) {
 
 		start, _ := awgparams.Generate()
 		flip, _ := awgparams.Generate()
-		errStart := dev.ApplyParams(start) // как при старте
-		errFlip := dev.ApplyParams(flip)   // flag-day flip на лету
+		errStart := dev.ApplyParams(hardened(start)) // как при старте
+		errFlip := dev.ApplyParams(hardened(flip))   // flag-day flip на лету
 		dev.dev.Close()
 
 		if errStart != nil || errFlip != nil {

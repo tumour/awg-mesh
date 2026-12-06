@@ -1,6 +1,7 @@
 package wg
 
 import (
+	"encoding/hex"
 	"fmt"
 	"strconv"
 	"testing"
@@ -19,32 +20,46 @@ import (
 func netParamsFromUAPI(t testing.TB, uapi string) map[string]string {
 	t.Helper()
 	out := map[string]string{}
-	for _, k := range []string{"jc", "jmin", "jmax", "s1", "s2", "s3", "s4", "h1", "h2", "h3", "h4"} {
+	for _, k := range []string{"jc", "jmin", "jmax", "s1", "s2", "s3", "s4", "h1", "h2", "h3", "h4",
+		"random_trailers", "content_padding_addition", "rekey_after_time", "keepalive_timeout"} {
 		v, ok := uapiValue(uapi, k)
 		if !ok {
 			v = "0"
 		}
 		out[k] = v
 	}
+	out["header_protection_key"], _ = uapiValue(uapi, "header_protection_key") // нулевой не печатается
 	return out
 }
 
-// expectedNetParams — то, что device обязан показать после успешного применения p.
-func expectedNetParams(p awgparams.Params) map[string]string {
+// expectedNetParams — то, что device обязан показать после успешного применения w.
+func expectedNetParams(w awgparams.Wire) map[string]string {
+	p, pr := w.Params, w.Protection
 	h := func(r awgparams.HeaderRange) string {
 		if r.Min == r.Max {
 			return strconv.FormatUint(uint64(r.Min), 10)
 		}
 		return fmt.Sprintf("%d-%d", r.Min, r.Max)
 	}
+	r := func(u awgparams.UintRange) string { return h(awgparams.HeaderRange(u)) }
+	key := hex.EncodeToString(pr.HeaderKey[:])
+	if pr.HeaderKey == ([32]byte{}) {
+		key = "" // нулевой ключ = защита выключена, device его не печатает
+	}
+	trailers := "0"
+	if pr.RandomTrailers {
+		trailers = "1"
+	}
 	return map[string]string{
 		"jc": strconv.Itoa(p.Jc), "jmin": strconv.Itoa(p.Jmin), "jmax": strconv.Itoa(p.Jmax),
 		"s1": strconv.Itoa(p.S1), "s2": strconv.Itoa(p.S2), "s3": strconv.Itoa(p.S3), "s4": strconv.Itoa(p.S4),
 		"h1": h(p.H1), "h2": h(p.H2), "h3": h(p.H3), "h4": h(p.H4),
+		"header_protection_key": key, "random_trailers": trailers,
+		"content_padding_addition": r(pr.Padding), "rekey_after_time": r(pr.RekeyAfter), "keepalive_timeout": r(pr.Keepalive),
 	}
 }
 
-func assertDeviceParams(t testing.TB, n *tnode, want awgparams.Params, why string) {
+func assertDeviceParams(t testing.TB, n *tnode, want awgparams.Wire, why string) {
 	t.Helper()
 	got := netParamsFromUAPI(t, n.uapi(t))
 	exp := expectedNetParams(want)
@@ -60,14 +75,16 @@ func assertDeviceParams(t testing.TB, n *tnode, want awgparams.Params, why strin
 // jmin>jmax успевает записать H и S ДО отказа — без собственной проверки до IpcSet
 // нода осталась бы с половиной нового набора (рассинхрон со всем mesh).
 func TestApplyParams_RejectedSetLeavesDeviceUntouched(t *testing.T) {
-	good := mustGenerate(t)
+	good := hardened(mustGenerate(t))
 	// Порча поверх заметно другого набора: если device успеет записать H/S до отказа,
 	// assertDeviceParams это увидит.
-	changed := good
-	changed.H1 = shiftRange(good.H1)
-	changed.S1 = good.S1 + 1
-	for name, bad := range awgtest.DeviceInvalid(changed) {
+	changed := good.Params
+	changed.H1 = shiftRange(changed.H1)
+	changed.S1++
+	for name, badParams := range awgtest.DeviceInvalid(changed) {
 		t.Run(name, func(t *testing.T) {
+			bad := good
+			bad.Params = badParams
 			n := newTNode(t, "n", "100.64.0.20")
 			n.configureUp(t, good, awgparams.LocalObf{})
 			if err := n.dev.ApplyParams(bad); err == nil {
@@ -83,15 +100,15 @@ func TestApplyParams_RejectedSetLeavesDeviceUntouched(t *testing.T) {
 // совпадение padded-размеров) обязан применяться — его разослал seed, и нода, которая
 // откажется, останется на старом наборе одна против всего mesh.
 func TestApplyParams_NotStricterThanDevice(t *testing.T) {
-	good := mustGenerate(t)
-	for name, p := range awgtest.OutsidePolicyDeviceValid(good) {
+	base := mustGenerate(t)
+	for name, p := range awgtest.OutsidePolicyDeviceValid(base) {
 		t.Run(name, func(t *testing.T) {
 			n := newTNode(t, "n", "100.64.0.20")
-			n.configureUp(t, good, awgparams.LocalObf{})
-			if err := n.dev.ApplyParams(p); err != nil {
+			n.configureUp(t, hardened(base), awgparams.LocalObf{})
+			if err := n.dev.ApplyParams(hardened(p)); err != nil {
 				t.Fatalf("ApplyParams строже device: %v", err)
 			}
-			assertDeviceParams(t, n, p, "ApplyParams")
+			assertDeviceParams(t, n, hardened(p), "ApplyParams")
 		})
 	}
 }
@@ -104,8 +121,8 @@ func TestConfigure_LegacyStateOutsidePolicyStillStarts(t *testing.T) {
 	legacy := awgtest.Legacy()
 	nat := newTNode(t, "nat", "100.64.0.10")
 	pub := newTNode(t, "pub", "100.64.0.11")
-	pub.configureUp(t, legacy, awgparams.LocalObf{}, nat.asPeer(t, false))
-	nat.configureUp(t, legacy, awgparams.DefaultLocalObf(), pub.asPeer(t, true))
+	pub.configureUp(t, hardened(legacy), awgparams.LocalObf{}, nat.asPeer(t, false))
+	nat.configureUp(t, hardened(legacy), awgparams.DefaultLocalObf(), pub.asPeer(t, true))
 	if !reachable(t, nat, pub, upWithin) || !reachable(t, pub, nat, upWithin) {
 		t.Fatal("легаси-набор поднялся, но трафик не идёт")
 	}
@@ -138,15 +155,15 @@ func TestValidatedBoundaryParamsAcceptedByDevice(t *testing.T) {
 				t.Skipf("набор не валиден по Validate (это не про device): %v", err)
 			}
 			n := newTNode(t, "n", "100.64.0.20")
-			n.configureUp(t, p, awgparams.LocalObf{})
-			assertDeviceParams(t, n, p, "Configure")
-			if err := n.dev.ApplyParams(base); err != nil {
+			n.configureUp(t, hardened(p), awgparams.LocalObf{})
+			assertDeviceParams(t, n, hardened(p), "Configure")
+			if err := n.dev.ApplyParams(hardened(base)); err != nil {
 				t.Fatalf("ApplyParams base: %v", err)
 			}
-			if err := n.dev.ApplyParams(p); err != nil {
+			if err := n.dev.ApplyParams(hardened(p)); err != nil {
 				t.Fatalf("device отверг набор, прошедший Validate: %v", err)
 			}
-			assertDeviceParams(t, n, p, "ApplyParams")
+			assertDeviceParams(t, n, hardened(p), "ApplyParams")
 		})
 	}
 }
@@ -211,7 +228,7 @@ func FuzzDeviceLimitsMatchDevice(f *testing.F) {
 			t.Fatal(err)
 		}
 		got := netParamsFromUAPI(t, uapi)
-		for k, v := range expectedNetParams(p) {
+		for k, v := range expectedNetParams(awgparams.Wire{Params: p}) {
 			if got[k] != v {
 				t.Fatalf("device применил %s=%s, want %s (%+v)", k, got[k], v, p)
 			}
@@ -223,7 +240,7 @@ func FuzzDeviceLimitsMatchDevice(f *testing.F) {
 // (random_trailers, disable_cookies, …), keepalive печатается только ненулевым. Парсер
 // обязан их пережить и вернуть живой handshake и rx/tx — на этом стоит live-статус API.
 func TestPeerStats_RealDeviceAfterHandshake(t *testing.T) {
-	nat, pub := natPair(t, mustGenerate(t), awgparams.DefaultLocalObf(), awgparams.LocalObf{})
+	nat, pub := natPair(t, hardened(mustGenerate(t)), awgparams.DefaultLocalObf(), awgparams.LocalObf{})
 	if !reachable(t, nat, pub, upWithin) || !reachable(t, pub, nat, upWithin) {
 		t.Fatal("туннель не поднялся")
 	}
@@ -251,7 +268,7 @@ func TestPeerStats_RealDeviceAfterHandshake(t *testing.T) {
 // Keepalive ставится ТОЛЬКО пиру с endpoint'ом и ровно 25с: v3 сделал интервал
 // диапазоном — формат "25" обязан по-прежнему пониматься как фиксированное значение.
 func TestKeepalive_OnlyForEndpointPeers(t *testing.T) {
-	nat, pub := natPair(t, mustGenerate(t), awgparams.LocalObf{}, awgparams.LocalObf{})
+	nat, pub := natPair(t, hardened(mustGenerate(t)), awgparams.LocalObf{}, awgparams.LocalObf{})
 	if v, ok := uapiValue(nat.uapi(t), "persistent_keepalive_interval"); !ok || v != strconv.Itoa(persistentKeepaliveSec) {
 		t.Errorf("nat→pub (у pub есть endpoint): keepalive=%q ok=%v, want %d", v, ok, persistentKeepaliveSec)
 	}

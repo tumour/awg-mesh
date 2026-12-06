@@ -78,7 +78,7 @@ Commands:
   serve         Run only bootstrap-listener (without wg-device; for debug/testing)
   status        Print current state and peer info
   token         Re-print the join-token from existing state (for onboarding nodes)
-  set-params    (seed) Schedule a network-wide AWG-2.0 params flag-day (S3/S4/H ranges)
+  set-params    (seed) Rotate network params (--regenerate) or set DPI-bypass I1 (--sni / --i1)
   revoke        (seed) Revoke a node by mesh-IP or pubkey (permanent tombstone, gossiped)
   leave         Leave the mesh cleanly: announce own tombstone, then bring the node down
   self-upgrade  Replace the binary with a new one, auto-rollback on lost mesh connectivity

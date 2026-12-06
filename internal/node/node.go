@@ -35,8 +35,8 @@ import (
 // вместе с Options.NewDevice/Linker позволяет прогнать run-flow с фейками, без
 // реального TUN/root.
 type Device interface {
-	Configure(priv wgkey.Private, awgp awgparams.Params, localObf awgparams.LocalObf, peers []state.Peer, selfPubKey wgkey.Public) error
-	ApplyParams(awgp awgparams.Params) error
+	Configure(priv wgkey.Private, w awgparams.Wire, localObf awgparams.LocalObf, peers []state.Peer, selfPubKey wgkey.Public) error
+	ApplyParams(w awgparams.Wire) error
 	ApplyObf(localObf awgparams.LocalObf) error
 	UpdatePeer(p state.Peer) error
 	RemovePeer(pubkeyBase64 string) error
@@ -195,9 +195,14 @@ func Run(ctx context.Context, opts Options) error {
 		logger.Warn("cleanup stale interface failed", "iface", opts.Interface, "err", err)
 	}
 
-	// MTU awg0 с учётом AWG-overhead (s4-паддинг на каждый data-пакет) —
-	// иначе крупный TCP на путях с path-MTU < 1500 уходит в PMTU-блэкхол.
-	mtu := wg.TunMTU(s.AwgParams.S4)
+	// В device уходит защищённый набор, выведенный из state (state не меняется: откат
+	// бинаря на версию без защит возвращает ноду в старую сеть).
+	wire := awgparams.Harden(s.AwgParams, s.ClusterSecret)
+
+	// MTU awg0 с учётом AWG-overhead (s4-паддинг на каждый data-пакет) — от S4, который
+	// реально уйдёт в device. Иначе крупный TCP на путях с path-MTU < 1500 уходит в
+	// PMTU-блэкхол.
+	mtu := wg.TunMTU(wire.Params.S4)
 
 	device, err := newDevice(opts.Interface, listenPort, mtu, logLevel)
 	if err != nil {
@@ -208,7 +213,7 @@ func Run(ctx context.Context, opts Options) error {
 	logger.Info("interface created", "iface", device.Name(),
 		"mesh_ip", s.NodeIP, "peers", len(s.Peers), "seed", s.IsSeed, "mtu", mtu)
 
-	if err := device.Configure(priv, s.AwgParams, s.LocalObf, s.Peers, pub); err != nil {
+	if err := device.Configure(priv, wire, s.LocalObf, s.Peers, pub); err != nil {
 		return fmt.Errorf("configure device: %w", err)
 	}
 	if err := device.Up(); err != nil {
@@ -414,6 +419,7 @@ func (f *paramFlipper) observe(p *state.PendingParams, now time.Time) {
 // проверки) — снимаем его, оставаясь на текущем наборе.
 func (f *paramFlipper) applyIfDue(now time.Time) {
 	var applied awgparams.Params
+	var secret string // из того же снимка state: ключ заголовков выводится из него
 	var version uint64
 	var did bool // выставляется в fn только при реальном применении (Update гасит ErrNoChange в nil)
 	var dropped error
@@ -427,6 +433,7 @@ func (f *paramFlipper) applyIfDue(now time.Time) {
 			return nil
 		}
 		applied, version, did = s.Pending.Params, s.Pending.Version, true
+		secret = s.ClusterSecret
 		s.AwgParams = applied
 		s.ParamsVersion = version
 		s.Pending = nil
@@ -442,7 +449,7 @@ func (f *paramFlipper) applyIfDue(now time.Time) {
 	if !did {
 		return // не пора / держим коммит недостаточно давно / нет Pending
 	}
-	if err := f.dev.ApplyParams(applied); err != nil {
+	if err := f.dev.ApplyParams(awgparams.Harden(applied, secret)); err != nil {
 		// Слой откат/watchdog — отдельно; пока фиксируем. Связь восстановят
 		// рехендшейки, если остальные ноды применили тот же набор синхронно.
 		f.log.Error("flip: apply params to device failed", "version", version, "err", err)

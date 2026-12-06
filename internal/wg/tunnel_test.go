@@ -23,7 +23,7 @@ const upWithin = 10 * time.Second
 func TestTunnel_NATPairBidirectional(t *testing.T) {
 	for i := 0; i < 4; i++ {
 		p := mustGenerate(t)
-		nat, pub := natPair(t, p, awgparams.DefaultLocalObf(), awgparams.LocalObf{})
+		nat, pub := natPair(t, hardened(p), awgparams.DefaultLocalObf(), awgparams.LocalObf{})
 		if !reachable(t, nat, pub, upWithin) {
 			t.Fatalf("набор %d: nat→pub не доходит (params %+v)", i, p)
 		}
@@ -46,8 +46,8 @@ func TestTunnel_PublicReachesNATOnlyAfterNATLearnsEndpoint(t *testing.T) {
 	p := mustGenerate(t)
 	nat := newTNode(t, "nat", "100.64.0.10")
 	pub := newTNode(t, "pub", "100.64.0.11")
-	pub.configureUp(t, p, awgparams.LocalObf{}, nat.asPeer(t, false))
-	nat.configureUp(t, p, awgparams.LocalObf{}, pub.asPeer(t, false)) // endpoint публичной ещё не известен
+	pub.configureUp(t, hardened(p), awgparams.LocalObf{}, nat.asPeer(t, false))
+	nat.configureUp(t, hardened(p), awgparams.LocalObf{}, pub.asPeer(t, false)) // endpoint публичной ещё не известен
 
 	// Доказательство состоянием, а не таймаутом: у pub нет адреса, куда слать nat'у, а
 	// nat не знает, куда стучаться к pub. Трафик pub→nat физически некуда отправить.
@@ -92,7 +92,7 @@ func TestTunnel_I1VariantsKeepConnectivity(t *testing.T) {
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
-			nat, pub := natPair(t, mustGenerate(t), c.nat, c.pub)
+			nat, pub := natPair(t, hardened(mustGenerate(t)), c.nat, c.pub)
 			if !reachable(t, nat, pub, upWithin) || !reachable(t, pub, nat, upWithin) {
 				t.Fatal("связность сломана I1-вариантом")
 			}
@@ -104,27 +104,36 @@ func TestTunnel_I1VariantsKeepConnectivity(t *testing.T) {
 // параметра между нодами рвёт связь. Если тест зелёный при рассинхроне — параметр не
 // доезжает до device (молча игнорируется), и flag-day-логика держится на воздухе.
 func TestTunnel_NetParamMismatchBreaksTraffic(t *testing.T) {
-	cases := map[string]func(p *awgparams.Params){
-		"S1": func(p *awgparams.Params) { p.S1++ },
-		"S2": func(p *awgparams.Params) { p.S2++ },
-		"S4": func(p *awgparams.Params) { p.S4++ },
-		"H1": func(p *awgparams.Params) { p.H1 = shiftRange(p.H1) },
-		"H2": func(p *awgparams.Params) { p.H2 = shiftRange(p.H2) },
-		"H4": func(p *awgparams.Params) { p.H4 = shiftRange(p.H4) },
+	// S1/S2/H1/H2 — поля рукопожатия: оно не состоится. S4/H4 — поля данных: рукопожатие
+	// проходит, а данные отбрасываются (их и шлёт установленная сессия — датаграмм много).
+	cases := map[string]struct {
+		mut   func(p *awgparams.Params)
+		check func(t testing.TB, from, to *tnode)
+	}{
+		"S1": {func(p *awgparams.Params) { p.S1++ }, handshakeRejected},
+		"S2": {func(p *awgparams.Params) { p.S2++ }, handshakeRejected},
+		"S4": {func(p *awgparams.Params) { p.S4++ }, notDelivered},
+		"H1": {func(p *awgparams.Params) { p.H1 = shiftRange(p.H1) }, handshakeRejected},
+		"H2": {func(p *awgparams.Params) { p.H2 = shiftRange(p.H2) }, handshakeRejected},
+		"H4": {func(p *awgparams.Params) { p.H4 = shiftRange(p.H4) }, notDelivered},
 	}
-	for name, mut := range cases {
+	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
-			p := mustGenerate(t)
-			other := p
-			mut(&other)
-			if err := awgparams.Validate(other); err != nil {
-				t.Skipf("мутация дала невалидный набор (редкое пересечение): %v", err)
+			// Мутируем уже выведенный набор: ключ тот же, расходится только поле —
+			// иначе рассинхрон дал бы ключ (он зависит от params), а не само поле.
+			w := hardened(mustGenerate(t))
+			other := w
+			c.mut(&other.Params)
+			// Не Validate: защищённый набор (jc=0) вне политики ввода оператора, а
+			// проверяем ровно то, что примет device.
+			if err := other.CheckDeviceLimits(); err != nil {
+				t.Skipf("мутация дала набор, который device отвергнет (редкое пересечение): %v", err)
 			}
 			nat := newTNode(t, "nat", "100.64.0.10")
 			pub := newTNode(t, "pub", "100.64.0.11")
-			pub.configureUp(t, p, awgparams.LocalObf{}, nat.asPeer(t, false))
+			pub.configureUp(t, w, awgparams.LocalObf{}, nat.asPeer(t, false))
 			nat.configureUp(t, other, awgparams.LocalObf{}, pub.asPeer(t, true))
-			notDelivered(t, nat, pub) // датаграммы доходят до сокета и отбрасываются
+			c.check(t, nat, pub)
 		})
 	}
 }
@@ -160,17 +169,17 @@ func TestTunnel_FlagDayFlipLive(t *testing.T) {
 			if p2.S4 == p1.S4 {
 				p2.S4++
 			}
-			nat, pub := natPair(t, p1, awgparams.DefaultLocalObf(), awgparams.LocalObf{})
+			nat, pub := natPair(t, hardened(p1), awgparams.DefaultLocalObf(), awgparams.LocalObf{})
 			if !reachable(t, nat, pub, upWithin) || !reachable(t, pub, nat, upWithin) {
 				t.Fatal("до flip'а туннель не поднялся")
 			}
 
-			if err := nat.dev.ApplyParams(p2); err != nil {
+			if err := nat.dev.ApplyParams(hardened(p2)); err != nil {
 				t.Fatalf("ApplyParams nat: %v", err)
 			}
 			notDelivered(t, nat, pub) // flip только одной стороны → рассинхрон → отброс
 
-			if err := pub.dev.ApplyParams(p2); err != nil {
+			if err := pub.dev.ApplyParams(hardened(p2)); err != nil {
 				t.Fatalf("ApplyParams pub: %v", err)
 			}
 			if !reachable(t, nat, pub, upWithin) {
@@ -191,7 +200,8 @@ func TestTunnel_ParamFlipStormUnderLoad(t *testing.T) {
 	p1 := mustGenerate(t)
 	p2 := p1
 	p2.S4 = p1.S4%20 + 30 // заметно другой S4 → другой offset в буфере
-	nat, pub := natPair(t, p1, awgparams.DefaultLocalObf(), awgparams.LocalObf{})
+	w1, w2 := hardened(p1), hardened(p2)
+	nat, pub := natPair(t, w1, awgparams.DefaultLocalObf(), awgparams.LocalObf{})
 	if !reachable(t, nat, pub, upWithin) || !reachable(t, pub, nat, upWithin) {
 		t.Fatal("туннель не поднялся")
 	}
@@ -221,11 +231,11 @@ func TestTunnel_ParamFlipStormUnderLoad(t *testing.T) {
 		go func(n *tnode) {
 			defer flips.Done()
 			for i := 0; i < 40; i++ {
-				p := p1
+				w := w1
 				if i%2 == 0 {
-					p = p2
+					w = w2
 				}
-				if err := n.dev.ApplyParams(p); err != nil {
+				if err := n.dev.ApplyParams(w); err != nil {
 					t.Errorf("%s: ApplyParams #%d: %v", n.name, i, err)
 					return
 				}
@@ -238,7 +248,7 @@ func TestTunnel_ParamFlipStormUnderLoad(t *testing.T) {
 	wg.Wait()
 
 	for _, n := range []*tnode{nat, pub} {
-		if err := n.dev.ApplyParams(p2); err != nil {
+		if err := n.dev.ApplyParams(w2); err != nil {
 			t.Fatalf("%s: финальный ApplyParams: %v", n.name, err)
 		}
 	}
@@ -264,7 +274,7 @@ func TestTunnel_I1HotSwapDuringHandshakes(t *testing.T) {
 		{I1: "<b 0xc0ffee><r 40>"},
 		{I1: "<r 128>", I2: "<t>"},
 	}
-	nat, pub := natPair(t, mustGenerate(t), specs[0], awgparams.LocalObf{})
+	nat, pub := natPair(t, hardened(mustGenerate(t)), specs[0], awgparams.LocalObf{})
 	if !reachable(t, nat, pub, upWithin) {
 		t.Fatal("туннель не поднялся")
 	}
@@ -348,7 +358,7 @@ func waitHandshake(t testing.TB, from, to *tnode, within time.Duration) bool {
 func TestTunnel_LargePacketWithLargeS4(t *testing.T) {
 	p := mustGenerate(t)
 	p.S4 = 64
-	nat, pub := natPair(t, p, awgparams.DefaultLocalObf(), awgparams.LocalObf{})
+	nat, pub := natPair(t, hardened(p), awgparams.DefaultLocalObf(), awgparams.LocalObf{})
 	if !reachable(t, nat, pub, upWithin) {
 		t.Fatal("туннель не поднялся")
 	}

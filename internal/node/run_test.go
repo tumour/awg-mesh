@@ -25,27 +25,31 @@ type fakeDevice struct {
 	configured      bool
 	configuredObf   awgparams.LocalObf // что ушло в Configure (для проверки backfill I1)
 	configuredPeers []state.Peer       // что ушло в Configure (для проверки startup-prune)
+	configuredWire  awgparams.Wire     // что ушло в Configure (защищённый набор)
 	appliedParams   bool
+	appliedWire     awgparams.Wire     // что ушло в ApplyParams
 	applyParamsErr  error              // инъекция: ошибка из ApplyParams (для error-ветки flip)
 	appliedObf      awgparams.LocalObf // что ушло в ApplyObf (проверка применения присланного I1)
 	applyObfErr     error              // инъекция: ошибка из ApplyObf (для retry-ветки reconciler)
-	removePeerErr   error    // инъекция: ошибка из RemovePeer (для retry-ветки reap)
-	updated         []string // pubkeys через UpdatePeer
-	removed         []string // pubkeys через RemovePeer
+	removePeerErr   error              // инъекция: ошибка из RemovePeer (для retry-ветки reap)
+	updated         []string           // pubkeys через UpdatePeer
+	removed         []string           // pubkeys через RemovePeer
 	upped           bool
 	closed          bool
 }
 
-func (f *fakeDevice) Configure(_ wgkey.Private, _ awgparams.Params, lo awgparams.LocalObf, peers []state.Peer, _ wgkey.Public) error {
+func (f *fakeDevice) Configure(_ wgkey.Private, w awgparams.Wire, lo awgparams.LocalObf, peers []state.Peer, _ wgkey.Public) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.configured = true
+	f.configuredWire = w
 	f.configuredObf = lo
 	f.configuredPeers = append([]state.Peer(nil), peers...)
 	return nil
 }
-func (f *fakeDevice) ApplyParams(awgparams.Params) error {
+func (f *fakeDevice) ApplyParams(w awgparams.Wire) error {
 	f.appliedParams = true
+	f.appliedWire = w
 	return f.applyParamsErr
 }
 func (f *fakeDevice) ApplyObf(lo awgparams.LocalObf) error {
@@ -178,6 +182,13 @@ func TestRunOrchestratesDeviceAndLinker(t *testing.T) {
 // затем завершение) и возвращает Store + device для ассертов состояния.
 func runOnce(t *testing.T, st *state.State) (*state.Store, *fakeDevice) {
 	t.Helper()
+	store, dev, _ := runOnceMTU(t, st)
+	return store, dev
+}
+
+// runOnceMTU — runOnce, плюс MTU, с которым Run создал device.
+func runOnceMTU(t *testing.T, st *state.State) (*state.Store, *fakeDevice, int) {
+	t.Helper()
 	priv, err := wgkey.GeneratePrivate()
 	if err != nil {
 		t.Fatal(err)
@@ -197,17 +208,21 @@ func runOnce(t *testing.T, st *state.State) (*state.Store, *fakeDevice) {
 	dev := &fakeDevice{name: "awgtest0"}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
+	var gotMTU int
 	if err := Run(ctx, Options{
 		StateFile:      path,
 		Interface:      "awg0",
 		GossipInterval: 0,
 		Logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
-		NewDevice:      func(string, int, int, int) (Device, error) { return dev, nil },
-		Linker:         &fakeLinker{},
+		NewDevice: func(_ string, _ int, mtu int, _ int) (Device, error) {
+			gotMTU = mtu
+			return dev, nil
+		},
+		Linker: &fakeLinker{},
 	}); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	return state.NewStore(path), dev
+	return state.NewStore(path), dev, gotMTU
 }
 
 // Мигрированная нода с ПУСТЫМ local_obf обязана получить DefaultI1 при старте — и в

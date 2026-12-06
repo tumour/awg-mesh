@@ -8,7 +8,9 @@ package wg
 
 import (
 	"encoding/base64"
+	"encoding/hex"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/amnezia-vpn/amneziawg-go/v3/conn"
@@ -90,13 +92,14 @@ func New(name string, listenPort, mtu, logLevel int) (*Device, error) {
 // например если на хосте уже есть awg0, ядро выделит awg1).
 func (d *Device) Name() string { return d.name }
 
-// Configure применяет начальный конфиг (private_key + awg-params + все peer'ы).
+// Configure применяет начальный конфиг: private_key, набор w (сетевые params и защиты,
+// см. awgparams.Harden) и все peer'ы.
 // Использует replace_peers=true чтобы сбросить любое существующее состояние.
 //
 // selfPubKey — наш собственный pubkey, исключается из peer-list'а.
 func (d *Device) Configure(
 	priv wgkey.Private,
-	awgp awgparams.Params,
+	w awgparams.Wire,
 	localObf awgparams.LocalObf,
 	peers []state.Peer,
 	selfPubKey wgkey.Public,
@@ -107,7 +110,7 @@ func (d *Device) Configure(
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "private_key=%s\n", priv.Hex())
 	fmt.Fprintf(&sb, "listen_port=%d\n", d.listenPort)
-	sb.WriteString(NetParamsUAPI(awgp))
+	sb.WriteString(wireUAPI(w))
 	sb.WriteString(LocalObfUAPI(localObf))
 	sb.WriteString("replace_peers=true\n")
 
@@ -169,19 +172,19 @@ func (d *Device) Close() {
 	}
 }
 
-// ApplyParams применяет СЕТЕВЫЕ params к уже поднятому awg0 на лету (flag-day
-// flip) — через UAPI, без replace_peers и пересоздания интерфейса. Туннели
-// рехендшейкаются на новых S/H, но IP/маршруты/пиры сохраняются. Ошибка → device
+// ApplyParams применяет набор (сетевые params + защиты) к уже поднятому awg0 на лету
+// (flag-day flip) — через UAPI, без replace_peers и пересоздания интерфейса. Туннели
+// рехендшейкаются на новом наборе, но IP/маршруты/пиры сохраняются. Ошибка → device
 // остаётся на прежнем наборе: лимиты device проверяем ДО IpcSet, потому что
-// amneziawg-go отвергает часть наборов (jmin>jmax) уже ПОСЛЕ записи H/S —
-// полуприменённый набор = рассинхрон со всем mesh. Именно лимиты device, а не политика
-// Validate: набор разослал seed, и нода, отказавшаяся строже библиотеки, осталась бы
-// на старом наборе одна.
-func (d *Device) ApplyParams(p awgparams.Params) error {
-	if err := awgparams.CheckDeviceLimits(p); err != nil {
+// amneziawg-go отвергает часть наборов уже ПОСЛЕ записи части полей (jmin>jmax — после
+// H/S; ключ заголовков при S<12 — после хвостов и добавки) — полуприменённый набор =
+// рассинхрон со всем mesh. Именно лимиты device, а не политика Validate: набор разослал
+// seed, и нода, отказавшаяся строже библиотеки, осталась бы на старом наборе одна.
+func (d *Device) ApplyParams(w awgparams.Wire) error {
+	if err := w.CheckDeviceLimits(); err != nil {
 		return fmt.Errorf("net-params: %w", err)
 	}
-	if err := d.dev.IpcSet(NetParamsUAPI(p)); err != nil {
+	if err := d.dev.IpcSet(wireUAPI(w)); err != nil {
 		return fmt.Errorf("IpcSet net-params: %w", err)
 	}
 	return nil
@@ -210,6 +213,33 @@ func NetParamsUAPI(p awgparams.Params) string {
 		fmt.Fprintf(&sb, "h%d=%d-%d\n", i+1, h.Min, h.Max)
 	}
 	return sb.String()
+}
+
+// ProtectionUAPI — защиты AWG 3 в UAPI-формате device. Все ключи всегда, явными
+// значениями: IpcSet начинает с текущих значений device, и пропущенный ключ оставил бы
+// прежний (горячая смена набора применилась бы наполовину).
+func ProtectionUAPI(pr awgparams.Protection) string {
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "header_protection_key=%s\n", hex.EncodeToString(pr.HeaderKey[:]))
+	fmt.Fprintf(&sb, "random_trailers=%t\n", pr.RandomTrailers)
+	fmt.Fprintf(&sb, "content_padding_addition=%s\n", uintRangeUAPI(pr.Padding))
+	fmt.Fprintf(&sb, "rekey_after_time=%s\n", uintRangeUAPI(pr.RekeyAfter))
+	fmt.Fprintf(&sb, "keepalive_timeout=%s\n", uintRangeUAPI(pr.Keepalive))
+	return sb.String()
+}
+
+// wireUAPI — весь набор для device. Защиты после S: ключ заголовков device проверяет
+// против уже записанных S1-S4.
+func wireUAPI(w awgparams.Wire) string {
+	return NetParamsUAPI(w.Params) + ProtectionUAPI(w.Protection)
+}
+
+// uintRangeUAPI — диапазон в формате библиотеки: "lo-hi" или "lo" при lo==hi.
+func uintRangeUAPI(r awgparams.UintRange) string {
+	if r.Min == r.Max {
+		return strconv.FormatUint(uint64(r.Min), 10)
+	}
+	return fmt.Sprintf("%d-%d", r.Min, r.Max)
 }
 
 // LocalObfUAPI — per-node CPS-пакеты I1-I5 в UAPI-формате (только непустые).

@@ -17,7 +17,10 @@ import (
 )
 
 // ProtoVersion — версия wire-протокола. При несовпадении handshake отклоняется.
-const ProtoVersion = 1
+//
+// 2 — защиты AWG 3 встроены (awgparams.Harden): туннель с нодой прошлой версии не
+// поднимется, поэтому и join между версиями отклоняется внятной ошибкой.
+const ProtoVersion = 2
 
 // HelloRequest — первое сообщение клиента после Noise-handshake'а.
 type HelloRequest struct {
