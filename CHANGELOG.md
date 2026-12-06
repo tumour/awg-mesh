@@ -3,7 +3,7 @@
 Формат — [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
 версионирование — [SemVer](https://semver.org/lang/ru/) (0.x — API не стабилен).
 
-## [Unreleased]
+## [0.9.0] — 2026-12-06
 
 **Несовместимо с 0.8.0 и старше: обновить все ноды.** Пока сеть смешанная, ноды
 разных версий друг друга не видят; join между версиями отклоняется с ошибкой версии
@@ -575,6 +575,7 @@ security-векторов control plane, надёжность записи на 
   сервер только на mesh-IP.
 - Packaging: `.deb` через nfpm (amd64/arm64), systemd-unit, GHA CI/Release.
 
+[0.9.0]: https://github.com/tumour/awg-mesh/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/tumour/awg-mesh/compare/v0.7.2...v0.8.0
 [0.7.2]: https://github.com/tumour/awg-mesh/compare/v0.7.1...v0.7.2
 [0.7.1]: https://github.com/tumour/awg-mesh/compare/v0.7.0...v0.7.1
