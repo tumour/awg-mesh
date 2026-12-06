@@ -199,3 +199,27 @@ func deref(b *[]byte) []byte {
 	}
 	return *b
 }
+
+// Ни одна датаграмма не уходит в провод без обфускации: рукопожатие с открытым заголовком
+// WireGuard (тип 1 и три нулевых байта) — готовая сигнатура для DPI. Библиотека применяет
+// S/H/ключ в КОНЦЕ IpcSet, а пиры из той же операции стартуют и шлют рукопожатие сразу,
+// если device уже поднят, — с прежними (нулевыми) параметрами.
+func TestConfigure_NoPlainHandshakeOnStart(t *testing.T) {
+	w := hardened(mustGenerate(t))
+	nat := newTNode(t, "nat", "100.64.0.10")
+	pub := newTNode(t, "pub", "100.64.0.11")
+	other := newTNode(t, "other", "100.64.0.12")
+	pub.configureUp(t, w, awgparams.LocalObf{}, nat.asPeer(t, false))
+	// pub — НЕ последний пир: библиотека стартует пира при переходе к следующему, а
+	// параметры device применяет в конце операции (у живой ноды пиров много).
+	nat.configureUp(t, w, awgparams.DefaultLocalObf(), pub.asPeer(t, true), other.asPeer(t, false))
+	if !reachable(t, nat, pub, upWithin) {
+		t.Fatal("туннель не поднялся")
+	}
+	plain := []byte{1, 0, 0, 0}
+	for i, d := range pub.log.snapshot() {
+		if bytes.HasPrefix(d, plain) || len(d) == 148 {
+			t.Fatalf("датаграмма #%d (%d байт) — открытое рукопожатие WireGuard: %x", i, len(d), d[:min(len(d), 16)])
+		}
+	}
+}

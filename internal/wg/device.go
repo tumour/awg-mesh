@@ -93,8 +93,13 @@ func New(name string, listenPort, mtu, logLevel int) (*Device, error) {
 func (d *Device) Name() string { return d.name }
 
 // Configure применяет начальный конфиг: private_key, набор w (сетевые params и защиты,
-// см. awgparams.Harden) и все peer'ы.
-// Использует replace_peers=true чтобы сбросить любое существующее состояние.
+// см. awgparams.Harden) и все peer'ы. replace_peers=true сбрасывает прежних peer'ов.
+//
+// Две операции IpcSet, а не одна: библиотека применяет S/H/J и ключ заголовков в КОНЦЕ
+// операции, а peer'ов из той же операции стартует сразу (если device уже поднят — TUN
+// на Linux бывает поднят к моменту Configure). Их первое рукопожатие уходило бы с
+// нулевыми параметрами — открытым заголовком WireGuard, готовой сигнатурой для DPI.
+// Поэтому сначала параметры device целиком, потом peer'ы.
 //
 // selfPubKey — наш собственный pubkey, исключается из peer-list'а.
 func (d *Device) Configure(
@@ -104,16 +109,8 @@ func (d *Device) Configure(
 	peers []state.Peer,
 	selfPubKey wgkey.Public,
 ) error {
-	// Политику (awgparams.Validate) здесь НАМЕРЕННО не проверяем: это старт ноды, и state
-	// может нести легаси-набор вне политики (H из AWG-1.0 после миграции v1→v2), который
-	// библиотека принимает. Быть строже device на старте = апгрейд кладёт ноду.
-	var sb strings.Builder
-	fmt.Fprintf(&sb, "private_key=%s\n", priv.Hex())
-	fmt.Fprintf(&sb, "listen_port=%d\n", d.listenPort)
-	sb.WriteString(wireUAPI(w))
-	sb.WriteString(LocalObfUAPI(localObf))
-	sb.WriteString("replace_peers=true\n")
-
+	// Peer-блоки собираем до любого IpcSet: кривой ключ peer'а — ошибка без изменений device.
+	var peerCfg strings.Builder
 	for _, p := range peers {
 		if p.PublicKey == selfPubKey.String() {
 			continue
@@ -122,10 +119,23 @@ func (d *Device) Configure(
 		if err != nil {
 			return fmt.Errorf("peer %s: %w", p.Label, err)
 		}
-		sb.WriteString(block)
+		peerCfg.WriteString(block)
 	}
-	if err := d.dev.IpcSet(sb.String()); err != nil {
-		return fmt.Errorf("IpcSet: %w", err)
+
+	// Политику (awgparams.Validate) здесь НАМЕРЕННО не проверяем: это старт ноды, и state
+	// может нести легаси-набор вне политики (H из AWG-1.0 после миграции v1→v2), который
+	// библиотека принимает. Быть строже device на старте = апгрейд кладёт ноду.
+	var devCfg strings.Builder
+	fmt.Fprintf(&devCfg, "private_key=%s\n", priv.Hex())
+	fmt.Fprintf(&devCfg, "listen_port=%d\n", d.listenPort)
+	devCfg.WriteString(wireUAPI(w))
+	devCfg.WriteString(LocalObfUAPI(localObf))
+	devCfg.WriteString("replace_peers=true\n")
+	if err := d.dev.IpcSet(devCfg.String()); err != nil {
+		return fmt.Errorf("IpcSet device: %w", err)
+	}
+	if err := d.dev.IpcSet(peerCfg.String()); err != nil {
+		return fmt.Errorf("IpcSet peers: %w", err)
 	}
 	return nil
 }

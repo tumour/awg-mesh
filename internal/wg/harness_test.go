@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -37,6 +38,7 @@ type tnode struct {
 	rx    chan []byte             // пакеты, которые device отдал «в ОС» (дренаж Inbound)
 	wire  *atomic.Int64           // сколько UDP-датаграмм РЕАЛЬНО пришло на сокет ноды
 	first *atomic.Pointer[[]byte] // первая пришедшая датаграмма (что реально ушло в провод)
+	log   *datagramLog            // первые датаграммы, пришедшие на сокет
 }
 
 // newTNode создаёт ноду с mesh-IP ip. Inbound у ChannelTUN небуферизован: без
@@ -50,12 +52,13 @@ func newTNode(t testing.TB, name, ip string) *tnode {
 	ctun := tuntest.NewChannelTUN()
 	wire := new(atomic.Int64)
 	first := new(atomic.Pointer[[]byte])
-	bind := countingBind{Bind: conn.NewDefaultBind(), rx: wire, first: first}
+	dlog := new(datagramLog)
+	bind := countingBind{Bind: conn.NewDefaultBind(), rx: wire, first: first, log: dlog}
 	dev := &Device{
 		dev:  device.NewDevice(ctun.TUN(), bind, device.NewLogger(device.LogLevelSilent, "")),
 		name: name,
 	}
-	n := &tnode{name: name, ip: netip.MustParseAddr(ip), priv: priv, dev: dev, ctun: ctun, rx: make(chan []byte, 4096), wire: wire, first: first}
+	n := &tnode{name: name, ip: netip.MustParseAddr(ip), priv: priv, dev: dev, ctun: ctun, rx: make(chan []byte, 4096), wire: wire, first: first, log: dlog}
 	stop := make(chan struct{})
 	go n.drain(stop)
 	t.Cleanup(func() {
@@ -221,6 +224,29 @@ type countingBind struct {
 	conn.Bind
 	rx    *atomic.Int64
 	first *atomic.Pointer[[]byte]
+	log   *datagramLog
+}
+
+// datagramLog — первые maxLogged датаграмм, пришедших на сокет (копии).
+type datagramLog struct {
+	mu   sync.Mutex
+	pkts [][]byte
+}
+
+const maxLogged = 256
+
+func (l *datagramLog) add(b []byte) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.pkts) < maxLogged {
+		l.pkts = append(l.pkts, bytes.Clone(b))
+	}
+}
+
+func (l *datagramLog) snapshot() [][]byte {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([][]byte(nil), l.pkts...)
 }
 
 func (b countingBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
@@ -229,6 +255,9 @@ func (b countingBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 	for i, fn := range fns {
 		wrapped[i] = func(packets [][]byte, sizes []int, eps []conn.Endpoint) (int, error) {
 			n, err := fn(packets, sizes, eps)
+			for i := 0; i < n; i++ {
+				b.log.add(packets[i][:sizes[i]])
+			}
 			if n > 0 && b.first.Load() == nil {
 				d := bytes.Clone(packets[0][:sizes[0]])
 				b.first.CompareAndSwap(nil, &d)
